@@ -1,0 +1,1296 @@
+package glink
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	laravel "go.laravel.com"
+	"go.laravel.com/config"
+	"go.laravel.com/routing"
+)
+
+const (
+	// DefaultBasePath is the default mount prefix for the host app BFF endpoints.
+	DefaultBasePath = "/api/glink"
+	// DefaultOAuthCookieName is the default HttpOnly cookie storing sealed PKCE/CSRF state.
+	DefaultOAuthCookieName = "glink_oauth_state"
+	// DefaultUploadQuotaBytes is the default rolling 24h per-user upload quota (250 MiB).
+	DefaultUploadQuotaBytes int64 = 250 * 1024 * 1024
+	// DefaultUploadQuotaWindow is the default rolling upload quota window (24h).
+	DefaultUploadQuotaWindow = 24 * time.Hour
+
+	maxImageUploadBytes int64 = 10 * 1024 * 1024  // 10 MiB
+	maxVideoUploadBytes int64 = 100 * 1024 * 1024 // 100 MiB
+
+	oauthRefreshLeeway = 60 * time.Second
+	oauthStateTTL      = 10 * time.Minute
+)
+
+// Caller represents the authenticated host-application user resolved by
+// IdentityResolver.
+type Caller struct {
+	UserID        string
+	Email         string
+	EmailVerified bool
+	Name          string
+}
+
+// IdentityResolver authenticates an incoming HTTP request to the host app.
+// Return (nil, nil) for unauthenticated requests (yields 401 Unauthorized), or
+// a non-nil error for unexpected authentication backend failures.
+type IdentityResolver func(r *http.Request) (*Caller, error)
+
+// Config configures the Glink BFF Service and Laravel package.
+type Config struct {
+	// BaseURL is the Glink server origin (default: "https://glink.so").
+	BaseURL string
+	// APIKey is the Glink project API key. When empty, the service runs in
+	// graceful disabled mode (GET /api/glink/status returns enabled: false).
+	APIKey string
+	// ProjectID is the Glink project ID used as client_id in OAuth authorize URLs.
+	ProjectID string
+	// Username is the Glink creator username used for BuildEmbedURL.
+	Username string
+	// ProjectSlug is the Glink project slug used for BuildEmbedURL.
+	ProjectSlug string
+	// SourceApp identifies the host application in provenance and claim handoffs.
+	SourceApp string
+
+	// EncryptionSecret is used with HKDF-SHA256 + AES-256-GCM to encrypt OAuth
+	// tokens at rest, email proofs at rest, and HttpOnly OAuth state cookies.
+	EncryptionSecret string
+	// PublicBaseURL is the host application's public origin (e.g. "https://app.example.com")
+	// used to build OAuth redirect_uri. When empty, derived from incoming request headers.
+	PublicBaseURL string
+	// BasePath is the HTTP route prefix (default: "/api/glink").
+	BasePath string
+	// OAuthCookieName overrides the HttpOnly OAuth state cookie name
+	// (default: "glink_oauth_state").
+	OAuthCookieName string
+	// SecureCookies forces Secure=true on the OAuth state cookie. Also enabled
+	// automatically on HTTPS requests.
+	SecureCookies bool
+
+	// CacheTTL controls public project data (categories, changelogs) cache TTL
+	// on the default Client (default: 60s; negative disables caching).
+	CacheTTL time.Duration
+	// StaleWhileRevalidate controls the SWR window on the default Client (default: 5m).
+	StaleWhileRevalidate time.Duration
+
+	// UploadQuotaBytes is the rolling per-user upload byte limit (default: 250 MiB).
+	UploadQuotaBytes int64
+	// UploadQuotaWindow is the rolling upload quota window (default: 24h).
+	UploadQuotaWindow time.Duration
+
+	// DisableRoutes prevents Package.Register from auto-mounting HTTP routes.
+	DisableRoutes bool
+
+	// HTTPClient optionally overrides the *http.Client used by the default Client.
+	HTTPClient *http.Client
+	// Client optionally overrides the Glink External API client.
+	Client *Client
+	// Store persists host-app state (defaults to NewMemoryStore() if nil).
+	Store Store
+	// ResolveIdentity authenticates incoming BFF HTTP requests.
+	ResolveIdentity IdentityResolver
+	// Now optionally overrides the clock (primarily for tests).
+	Now func() time.Time
+}
+
+// Service implements the host-app Glink BFF logic and HTTP handlers.
+type Service struct {
+	cfg     Config
+	client  *Client
+	store   Store
+	crypto  *Crypto
+	now     func() time.Time
+	enabled bool
+
+	refreshLocksMu sync.Mutex
+	refreshLocks   map[string]*sync.Mutex
+}
+
+// NewService constructs a configured Glink BFF Service.
+func NewService(cfg Config) (*Service, error) {
+	cfg.BaseURL = strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
+	if cfg.BaseURL == "" {
+		cfg.BaseURL = DefaultBaseURL
+	}
+	cfg.APIKey = strings.TrimSpace(cfg.APIKey)
+	cfg.ProjectID = strings.TrimSpace(cfg.ProjectID)
+	cfg.Username = strings.TrimSpace(cfg.Username)
+	cfg.ProjectSlug = strings.TrimSpace(cfg.ProjectSlug)
+	cfg.SourceApp = strings.TrimSpace(cfg.SourceApp)
+	cfg.PublicBaseURL = strings.TrimRight(strings.TrimSpace(cfg.PublicBaseURL), "/")
+	cfg.BasePath = normalizeRoutePath(cfg.BasePath, DefaultBasePath)
+	if strings.TrimSpace(cfg.OAuthCookieName) == "" {
+		cfg.OAuthCookieName = DefaultOAuthCookieName
+	}
+	if cfg.UploadQuotaBytes <= 0 {
+		cfg.UploadQuotaBytes = DefaultUploadQuotaBytes
+	}
+	if cfg.UploadQuotaWindow <= 0 {
+		cfg.UploadQuotaWindow = DefaultUploadQuotaWindow
+	}
+	nowFn := cfg.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+
+	var cryptoHelper *Crypto
+	if strings.TrimSpace(cfg.EncryptionSecret) != "" {
+		var err error
+		cryptoHelper, err = NewCrypto(cfg.EncryptionSecret)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	store := cfg.Store
+	if store == nil {
+		store = NewMemoryStore()
+	}
+
+	client := cfg.Client
+	if client == nil {
+		client = NewClient(ClientConfig{
+			BaseURL:              cfg.BaseURL,
+			APIKey:               cfg.APIKey,
+			HTTPClient:           cfg.HTTPClient,
+			CacheTTL:             cfg.CacheTTL,
+			StaleWhileRevalidate: cfg.StaleWhileRevalidate,
+			Now:                  nowFn,
+		})
+	}
+
+	enabled := cfg.APIKey != "" || (cfg.Client != nil && cfg.Client.apiKey != "")
+
+	return &Service{
+		cfg:          cfg,
+		client:       client,
+		store:        store,
+		crypto:       cryptoHelper,
+		now:          nowFn,
+		enabled:      enabled,
+		refreshLocks: make(map[string]*sync.Mutex),
+	}, nil
+}
+
+// Package integrates Glink into a Laravel for Go v0.2.0 application.
+type Package struct {
+	configure []func(cfg *Config)
+	service   *Service
+}
+
+// New creates a Laravel for Go package for Glink.
+func New(configure ...func(cfg *Config)) *Package {
+	return &Package{configure: configure}
+}
+
+// Service returns the initialized *Service after Register has run.
+func (p *Package) Service() *Service {
+	return p.service
+}
+
+// Register initializes *Service from environment variables and configure callbacks,
+// registers it in the Laravel DI container, and mounts /api/glink/* routes.
+func (p *Package) Register(app *laravel.Registrar) error {
+	env := app.Env()
+	cfg := Config{
+		BaseURL:          env.String("GLINK_BASE_URL", DefaultBaseURL),
+		APIKey:           env.String("GLINK_API_KEY", ""),
+		ProjectID:        env.String("GLINK_PROJECT_ID", ""),
+		Username:         env.String("GLINK_USERNAME", ""),
+		ProjectSlug:      env.String("GLINK_PROJECT_SLUG", ""),
+		SourceApp:        env.String("GLINK_SOURCE_APP", ""),
+		EncryptionSecret: env.String("GLINK_ENCRYPTION_SECRET", ""),
+		PublicBaseURL:    env.String("GLINK_PUBLIC_BASE_URL", ""),
+		BasePath:         env.String("GLINK_BASE_PATH", DefaultBasePath),
+		SecureCookies:    env.Bool("GLINK_SECURE_COOKIES", false),
+	}
+	for _, fn := range p.configure {
+		if fn != nil {
+			fn(&cfg)
+		}
+	}
+
+	svc, err := NewService(cfg)
+	if err != nil {
+		return err
+	}
+	p.service = svc
+	app.Services(svc)
+
+	if !cfg.DisableRoutes {
+		app.Bare(func(route *routing.Router, _ *config.Config) {
+			Mount(route, svc)
+		})
+	}
+	return nil
+}
+
+// From retrieves the registered *Service from a Laravel context.
+func From(ctx context.Context) *Service {
+	return laravel.ServicesOf[*Service](ctx)
+}
+
+// Enabled reports whether a Glink API key is configured.
+func (s *Service) Enabled() bool {
+	return s != nil && s.enabled
+}
+
+// Client returns the underlying Glink External API client.
+func (s *Service) Client() *Client {
+	return s.client
+}
+
+// Store returns the configured host-app Store.
+func (s *Service) Store() Store {
+	return s.store
+}
+
+// BasePath returns the configured BFF route prefix (default "/api/glink").
+func (s *Service) BasePath() string {
+	return s.cfg.BasePath
+}
+
+type reportingAuth struct {
+	email              string
+	emailVerified      bool
+	emailVerifiedByApp bool
+	callOpts           []CallOption
+	account            *GlinkAccountProfile
+}
+
+func (s *Service) getRefreshLock(ownerID string) *sync.Mutex {
+	s.refreshLocksMu.Lock()
+	defer s.refreshLocksMu.Unlock()
+	mu, ok := s.refreshLocks[ownerID]
+	if !ok {
+		mu = &sync.Mutex{}
+		s.refreshLocks[ownerID] = mu
+	}
+	return mu
+}
+
+// resolveLinkedAccount loads the user's linked Glink OAuth account, automatically
+// refreshing and persisting rotated tokens when expiring within 60s.
+func (s *Service) resolveLinkedAccount(ctx context.Context, ownerID string) (*AccountLink, string, error) {
+	link, err := s.store.GetAccountLink(ctx, ownerID)
+	if err != nil || link == nil {
+		return nil, "", err
+	}
+	if s.crypto == nil {
+		return nil, "", NewError(http.StatusServiceUnavailable, "ENCRYPTION_UNCONFIGURED", "Glink encryption secret is not configured")
+	}
+
+	now := s.now().UTC()
+	if !link.TokenExpiresAt.Before(now.Add(oauthRefreshLeeway)) {
+		accessToken, err := s.crypto.DecryptOAuthToken(link.AccessTokenEnc)
+		if err != nil {
+			return nil, "", NewError(http.StatusInternalServerError, "TOKEN_DECRYPT_FAILED", "Failed to decrypt stored Glink OAuth token")
+		}
+		return link, accessToken, nil
+	}
+
+	// Token is expiring within 60s or expired — serialize refresh per owner to
+	// avoid refresh-token rotation collisions.
+	mu := s.getRefreshLock(ownerID)
+	mu.Lock()
+	defer mu.Unlock()
+
+	// Re-read after acquiring lock in case another request already refreshed it.
+	link, err = s.store.GetAccountLink(ctx, ownerID)
+	if err != nil || link == nil {
+		return nil, "", err
+	}
+	now = s.now().UTC()
+	if !link.TokenExpiresAt.Before(now.Add(oauthRefreshLeeway)) {
+		accessToken, err := s.crypto.DecryptOAuthToken(link.AccessTokenEnc)
+		if err != nil {
+			return nil, "", NewError(http.StatusInternalServerError, "TOKEN_DECRYPT_FAILED", "Failed to decrypt stored Glink OAuth token")
+		}
+		return link, accessToken, nil
+	}
+
+	refreshToken, err := s.crypto.DecryptOAuthToken(link.RefreshTokenEnc)
+	if err != nil || strings.TrimSpace(refreshToken) == "" {
+		return nil, "", NewError(http.StatusUnauthorized, "GLINK_TOKEN_EXPIRED", "Linked Glink session expired; please reconnect")
+	}
+
+	tokResp, err := s.client.ExchangeOAuthToken(ctx, OAuthTokenRequest{
+		GrantType:    "refresh_token",
+		RefreshToken: refreshToken,
+	})
+	if err != nil {
+		return nil, "", err
+	}
+
+	newAccessEnc, err := s.crypto.EncryptOAuthToken(tokResp.AccessToken)
+	if err != nil {
+		return nil, "", err
+	}
+	nextRefresh := strings.TrimSpace(tokResp.RefreshToken)
+	if nextRefresh == "" {
+		nextRefresh = refreshToken
+	}
+	newRefreshEnc, err := s.crypto.EncryptOAuthToken(nextRefresh)
+	if err != nil {
+		return nil, "", err
+	}
+
+	expiresIn := tokResp.ExpiresIn
+	if expiresIn <= 0 {
+		expiresIn = 3600
+	}
+
+	updated := *link
+	updated.AccessTokenEnc = newAccessEnc
+	updated.RefreshTokenEnc = newRefreshEnc
+	updated.TokenExpiresAt = now.Add(time.Duration(expiresIn) * time.Second)
+	updated.UpdatedAt = now
+	if tokResp.User.ID != "" {
+		updated.GlinkUserID = tokResp.User.ID
+	}
+	if tokResp.User.Username != "" {
+		updated.GlinkUsername = tokResp.User.Username
+	}
+	if tokResp.User.Name != "" {
+		updated.GlinkName = tokResp.User.Name
+	}
+	if tokResp.User.Email != "" {
+		updated.GlinkEmail = normalizeEmail(tokResp.User.Email)
+	}
+	if tokResp.User.AvatarURL != nil {
+		updated.GlinkAvatarURL = *tokResp.User.AvatarURL
+	}
+
+	if err := s.store.UpsertAccountLink(ctx, updated); err != nil {
+		return nil, "", err
+	}
+	return &updated, tokResp.AccessToken, nil
+}
+
+func accountProfileFromLink(link *AccountLink) *GlinkAccountProfile {
+	if link == nil {
+		return nil
+	}
+	var avatar *string
+	if strings.TrimSpace(link.GlinkAvatarURL) != "" {
+		v := link.GlinkAvatarURL
+		avatar = &v
+	}
+	linkedAt := link.LinkedAt.UTC()
+	return &GlinkAccountProfile{
+		ID:            link.GlinkUserID,
+		Name:          link.GlinkName,
+		Username:      link.GlinkUsername,
+		Email:         link.GlinkEmail,
+		EmailVerified: true,
+		AvatarURL:     avatar,
+		LinkedAt:      &linkedAt,
+	}
+}
+
+// resolveReportingAuth resolves the caller's verified identity without ever
+// trusting browser-supplied email fields.
+func (s *Service) resolveReportingAuth(ctx context.Context, caller *Caller, inlineEmailProof string, allowUnverified bool) (*reportingAuth, error) {
+	if caller == nil || strings.TrimSpace(caller.UserID) == "" {
+		return nil, NewError(http.StatusUnauthorized, "UNAUTHORIZED", "Authentication required")
+	}
+
+	// (a) Linked Glink OAuth account takes precedence.
+	link, accessToken, err := s.resolveLinkedAccount(ctx, caller.UserID)
+	if err != nil {
+		// In soft status checks, if the linked token is invalid/revoked (401/400),
+		// degrade cleanly instead of breaking the whole status endpoint.
+		var ge *GlinkError
+		if allowUnverified && errors.As(err, &ge) && (ge.Status == http.StatusUnauthorized || ge.Status == http.StatusBadRequest) {
+			link = nil
+			accessToken = ""
+		} else {
+			return nil, err
+		}
+	}
+	if link != nil && accessToken != "" {
+		return &reportingAuth{
+			email:         normalizeEmail(link.GlinkEmail),
+			emailVerified: true,
+			callOpts:      []CallOption{WithBearerToken(accessToken)},
+			account:       accountProfileFromLink(link),
+		}, nil
+	}
+
+	callerEmail := normalizeEmail(caller.Email)
+
+	// (b) Host app verified email.
+	if caller.EmailVerified && callerEmail != "" {
+		return &reportingAuth{
+			email:              callerEmail,
+			emailVerified:      true,
+			emailVerifiedByApp: true,
+		}, nil
+	}
+
+	// (c) Server-stored email OTP proof from /api/glink/verify/confirm.
+	if s.crypto != nil {
+		rec, err := s.store.GetEmailProof(ctx, caller.UserID)
+		if err != nil {
+			return nil, err
+		}
+		if rec != nil && rec.ExpiresAt.After(s.now().UTC()) {
+			proofEmail := normalizeEmail(rec.Email)
+			if proofEmail != "" && (callerEmail == "" || proofEmail == callerEmail) {
+				if proofPlain, err := s.crypto.DecryptEmailProof(rec.ProofEnc); err == nil && strings.TrimSpace(proofPlain) != "" {
+					return &reportingAuth{
+						email:         proofEmail,
+						emailVerified: true,
+						callOpts:      []CallOption{WithEmailProof(proofPlain)},
+					}, nil
+				}
+			}
+		}
+	}
+
+	// (d) Inline email proof forwarded on submit/upload (still bound to caller.Email).
+	if trimmedProof := strings.TrimSpace(inlineEmailProof); trimmedProof != "" && callerEmail != "" {
+		return &reportingAuth{
+			email:         callerEmail,
+			emailVerified: true,
+			callOpts:      []CallOption{WithEmailProof(trimmedProof)},
+		}, nil
+	}
+
+	if allowUnverified {
+		return &reportingAuth{
+			email:         callerEmail,
+			emailVerified: false,
+		}, nil
+	}
+	return nil, NewError(http.StatusForbidden, "EMAIL_NOT_VERIFIED", "Email verification is required before reporting or viewing private requests")
+}
+
+// GetStatus returns the caller's Glink integration status, unread/unseen counts,
+// linked Glink account, and project categories.
+func (s *Service) GetStatus(ctx context.Context, caller *Caller) (*StatusResponse, error) {
+	if caller == nil || strings.TrimSpace(caller.UserID) == "" {
+		return nil, NewError(http.StatusUnauthorized, "UNAUTHORIZED", "Authentication required")
+	}
+
+	if !s.Enabled() {
+		return &StatusResponse{
+			Enabled:        false,
+			EmailVerified:  caller.EmailVerified,
+			CanReport:      false,
+			ReportingEmail: normalizeEmail(caller.Email),
+			GlinkAccount:   nil,
+			Categories:     []Category{},
+		}, nil
+	}
+
+	auth, err := s.resolveReportingAuth(ctx, caller, "", true)
+	if err != nil {
+		return nil, err
+	}
+
+	categories, err := s.client.ListCategories(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if categories == nil {
+		categories = []Category{}
+	}
+
+	changelogs, err := s.client.ListChangelogs(ctx, defaultChangelogFetchLimit)
+	if err != nil {
+		return nil, err
+	}
+
+	changelogIDs := make([]string, len(changelogs))
+	for i, ch := range changelogs {
+		changelogIDs[i] = ch.ID
+	}
+	changelogStates, err := s.store.GetItemStates(ctx, caller.UserID, ItemKindChangelog, changelogIDs)
+	if err != nil {
+		return nil, err
+	}
+
+	unseenChangelogs := 0
+	unreadChangelogs := 0
+	for _, ch := range changelogs {
+		st := changelogStates[ch.ID]
+		if st.SeenAt == nil {
+			unseenChangelogs++
+		}
+		if st.ReadAt == nil {
+			unreadChangelogs++
+		}
+	}
+
+	unreadRequests := 0
+	if auth.emailVerified && auth.email != "" {
+		reqs, err := s.client.ListRequests(ctx, auth.email, "all", auth.callOpts...)
+		if err != nil {
+			return nil, err
+		}
+		reqIDs := make([]string, len(reqs))
+		for i, item := range reqs {
+			reqIDs[i] = item.ID
+		}
+		reqStates, err := s.store.GetItemStates(ctx, caller.UserID, ItemKindRequest, reqIDs)
+		if err != nil {
+			return nil, err
+		}
+		for _, item := range reqs {
+			st := reqStates[item.ID]
+			if isRequestUnread(item.LastOwnerActivityAt, st.ReadAt) {
+				unreadRequests++
+			}
+		}
+	}
+
+	return &StatusResponse{
+		Enabled:          true,
+		EmailVerified:    auth.emailVerified,
+		CanReport:        auth.emailVerified && auth.email != "",
+		ReportingEmail:   auth.email,
+		GlinkAccount:     auth.account,
+		UnreadChangelogs: unreadChangelogs,
+		UnseenChangelogs: unseenChangelogs,
+		UnreadRequests:   unreadRequests,
+		TotalUnread:      unreadChangelogs + unreadRequests,
+		Categories:       categories,
+	}, nil
+}
+
+// ListChangelogs fetches public changelogs annotated with per-user seen/read state.
+func (s *Service) ListChangelogs(ctx context.Context, caller *Caller, limit int) (*ChangelogsResponse, error) {
+	if err := s.requireEnabled(); err != nil {
+		return nil, err
+	}
+	if caller == nil || strings.TrimSpace(caller.UserID) == "" {
+		return nil, NewError(http.StatusUnauthorized, "UNAUTHORIZED", "Authentication required")
+	}
+
+	items, err := s.client.ListChangelogs(ctx, limit)
+	if err != nil {
+		return nil, err
+	}
+
+	ids := make([]string, len(items))
+	for i, ch := range items {
+		ids[i] = ch.ID
+	}
+	states, err := s.store.GetItemStates(ctx, caller.UserID, ItemKindChangelog, ids)
+	if err != nil {
+		return nil, err
+	}
+
+	out := make([]ChangelogWithState, len(items))
+	unseenCount := 0
+	unreadCount := 0
+	for i, ch := range items {
+		st := states[ch.ID]
+		seen := st.SeenAt != nil
+		read := st.ReadAt != nil
+		if !seen {
+			unseenCount++
+		}
+		if !read {
+			unreadCount++
+		}
+		out[i] = ChangelogWithState{
+			Changelog: ch,
+			Seen:      seen,
+			SeenAt:    cloneTimePtr(st.SeenAt),
+			Read:      read,
+			ReadAt:    cloneTimePtr(st.ReadAt),
+		}
+	}
+
+	return &ChangelogsResponse{
+		Changelogs:  out,
+		UnseenCount: unseenCount,
+		UnreadCount: unreadCount,
+	}, nil
+}
+
+// MarkChangelogsSeen marks changelogs seen_at ONLY (does NOT clear read/unread badge).
+// When ids is empty, marks all current public changelogs (up to 100) seen.
+func (s *Service) MarkChangelogsSeen(ctx context.Context, caller *Caller, ids []string) (int, error) {
+	if err := s.requireEnabled(); err != nil {
+		return 0, err
+	}
+	if caller == nil || strings.TrimSpace(caller.UserID) == "" {
+		return 0, NewError(http.StatusUnauthorized, "UNAUTHORIZED", "Authentication required")
+	}
+	targetIDs, err := s.resolveChangelogIDs(ctx, ids)
+	if err != nil {
+		return 0, err
+	}
+	return s.store.MarkSeen(ctx, caller.UserID, ItemKindChangelog, targetIDs, s.now().UTC())
+}
+
+// MarkChangelogsRead marks changelogs read_at AND seen_at (clears unread badge).
+// When ids is empty, marks all current public changelogs (up to 100) read.
+func (s *Service) MarkChangelogsRead(ctx context.Context, caller *Caller, ids []string) (int, error) {
+	if err := s.requireEnabled(); err != nil {
+		return 0, err
+	}
+	if caller == nil || strings.TrimSpace(caller.UserID) == "" {
+		return 0, NewError(http.StatusUnauthorized, "UNAUTHORIZED", "Authentication required")
+	}
+	targetIDs, err := s.resolveChangelogIDs(ctx, ids)
+	if err != nil {
+		return 0, err
+	}
+	return s.store.MarkRead(ctx, caller.UserID, ItemKindChangelog, targetIDs, s.now().UTC())
+}
+
+// MarkChangelogsUnread clears read_at for the supplied changelog IDs.
+func (s *Service) MarkChangelogsUnread(ctx context.Context, caller *Caller, ids []string) (int, error) {
+	if err := s.requireEnabled(); err != nil {
+		return 0, err
+	}
+	if caller == nil || strings.TrimSpace(caller.UserID) == "" {
+		return 0, NewError(http.StatusUnauthorized, "UNAUTHORIZED", "Authentication required")
+	}
+	clean := dedupeNonEmptyIDs(ids)
+	if len(clean) == 0 {
+		return 0, NewError(http.StatusBadRequest, "INVALID_IDS", "At least one changelog id is required")
+	}
+	return s.store.MarkUnread(ctx, caller.UserID, ItemKindChangelog, clean, s.now().UTC())
+}
+
+func (s *Service) resolveChangelogIDs(ctx context.Context, ids []string) ([]string, error) {
+	clean := dedupeNonEmptyIDs(ids)
+	if len(clean) > 0 {
+		return clean, nil
+	}
+	items, err := s.client.ListChangelogs(ctx, 100)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, len(items))
+	for i, ch := range items {
+		out[i] = ch.ID
+	}
+	return out, nil
+}
+
+// ListRequests lists the caller's private requests annotated with seen/read/unread state.
+func (s *Service) ListRequests(ctx context.Context, caller *Caller, status string) (*RequestsResponse, error) {
+	if err := s.requireEnabled(); err != nil {
+		return nil, err
+	}
+	auth, err := s.resolveReportingAuth(ctx, caller, "", false)
+	if err != nil {
+		return nil, err
+	}
+
+	status = strings.ToLower(strings.TrimSpace(status))
+	if status == "" {
+		status = "all"
+	}
+	if status != "open" && status != "closed" && status != "all" {
+		return nil, NewError(http.StatusBadRequest, "INVALID_STATUS", "status must be open, closed, or all")
+	}
+
+	items, err := s.client.ListRequests(ctx, auth.email, status, auth.callOpts...)
+	if err != nil {
+		return nil, err
+	}
+
+	ids := make([]string, len(items))
+	for i, item := range items {
+		ids[i] = item.ID
+	}
+	states, err := s.store.GetItemStates(ctx, caller.UserID, ItemKindRequest, ids)
+	if err != nil {
+		return nil, err
+	}
+
+	out := make([]RequestListItemWithState, len(items))
+	unreadCount := 0
+	for i, item := range items {
+		st := states[item.ID]
+		unread := isRequestUnread(item.LastOwnerActivityAt, st.ReadAt)
+		var reason *string
+		if unread && item.LastOwnerActivityKind != nil {
+			v := *item.LastOwnerActivityKind
+			reason = &v
+		}
+		if unread {
+			unreadCount++
+		}
+		out[i] = RequestListItemWithState{
+			RequestListItem: item,
+			Seen:            st.SeenAt != nil,
+			SeenAt:          cloneTimePtr(st.SeenAt),
+			Read:            st.ReadAt != nil,
+			ReadAt:          cloneTimePtr(st.ReadAt),
+			Unread:          unread,
+			UnreadReason:    reason,
+		}
+	}
+
+	return &RequestsResponse{
+		Requests:    out,
+		UnreadCount: unreadCount,
+	}, nil
+}
+
+// SubmitRequestInput is the BFF input for POST /api/glink/requests.
+// Note: Email is intentionally absent — never accepted from the browser.
+type SubmitRequestInput struct {
+	Title      string         `json:"title"`
+	Content    string         `json:"content"`
+	CategoryID string         `json:"categoryId,omitempty"`
+	ImageIDs   []string       `json:"imageIds,omitempty"`
+	Meta       map[string]any `json:"meta,omitempty"`
+	EmailProof string         `json:"emailProof,omitempty"`
+}
+
+// CreateRequest submits a private request on behalf of caller and marks the
+// creator's initial state read.
+func (s *Service) CreateRequest(ctx context.Context, caller *Caller, in SubmitRequestInput) (*CreatedRequest, error) {
+	if err := s.requireEnabled(); err != nil {
+		return nil, err
+	}
+	title := strings.TrimSpace(in.Title)
+	content := strings.TrimSpace(in.Content)
+	if title == "" {
+		return nil, NewError(http.StatusBadRequest, "TITLE_REQUIRED", "title is required")
+	}
+	if content == "" {
+		return nil, NewError(http.StatusBadRequest, "CONTENT_REQUIRED", "content is required")
+	}
+
+	auth, err := s.resolveReportingAuth(ctx, caller, in.EmailProof, false)
+	if err != nil {
+		return nil, err
+	}
+
+	created, err := s.client.CreateRequest(ctx, CreateRequestInput{
+		Title:              title,
+		Content:            content,
+		GuestEmail:         auth.email,
+		CategoryID:         strings.TrimSpace(in.CategoryID),
+		ImageIDs:           in.ImageIDs,
+		Meta:               in.Meta,
+		EmailVerifiedByApp: auth.emailVerifiedByApp,
+		SourceApp:          s.cfg.SourceApp,
+		ExternalUserID:     caller.UserID,
+	}, auth.callOpts...)
+	if err != nil {
+		return nil, err
+	}
+
+	// Auto-mark creator's initial state read so their own newly created request
+	// is never flagged unread.
+	_, _ = s.store.MarkRead(ctx, caller.UserID, ItemKindRequest, []string{created.ID}, s.now().UTC())
+	return created, nil
+}
+
+// GetThread loads a full request thread, marks seen_at = now (and read_at = now
+// when markRead is true), and annotates seen/read/unread state.
+func (s *Service) GetThread(ctx context.Context, caller *Caller, id string, markRead bool) (*ThreadWithState, error) {
+	if err := s.requireEnabled(); err != nil {
+		return nil, err
+	}
+	auth, err := s.resolveReportingAuth(ctx, caller, "", false)
+	if err != nil {
+		return nil, err
+	}
+
+	thread, err := s.client.GetThread(ctx, id, auth.email, auth.callOpts...)
+	if err != nil {
+		return nil, err
+	}
+
+	now := s.now().UTC()
+	if markRead {
+		if _, err := s.store.MarkRead(ctx, caller.UserID, ItemKindRequest, []string{thread.ID}, now); err != nil {
+			return nil, err
+		}
+	} else {
+		if _, err := s.store.MarkSeen(ctx, caller.UserID, ItemKindRequest, []string{thread.ID}, now); err != nil {
+			return nil, err
+		}
+	}
+
+	states, err := s.store.GetItemStates(ctx, caller.UserID, ItemKindRequest, []string{thread.ID})
+	if err != nil {
+		return nil, err
+	}
+	st := states[thread.ID]
+
+	lastOwnerAt, lastOwnerKind := computeThreadOwnerActivity(thread)
+	unread := isRequestUnread(lastOwnerAt, st.ReadAt)
+	var reason *string
+	if unread && lastOwnerKind != nil {
+		v := *lastOwnerKind
+		reason = &v
+	}
+
+	return &ThreadWithState{
+		Thread:       *thread,
+		Seen:         st.SeenAt != nil,
+		SeenAt:       cloneTimePtr(st.SeenAt),
+		Read:         st.ReadAt != nil,
+		ReadAt:       cloneTimePtr(st.ReadAt),
+		Unread:       unread,
+		UnreadReason: reason,
+	}, nil
+}
+
+// MarkRequestRead marks a request thread read_at = now and seen_at = now.
+func (s *Service) MarkRequestRead(ctx context.Context, caller *Caller, id string) error {
+	if err := s.requireEnabled(); err != nil {
+		return err
+	}
+	if caller == nil || strings.TrimSpace(caller.UserID) == "" {
+		return NewError(http.StatusUnauthorized, "UNAUTHORIZED", "Authentication required")
+	}
+	if strings.TrimSpace(id) == "" {
+		return NewError(http.StatusBadRequest, "INVALID_REQUEST_ID", "request id is required")
+	}
+	_, err := s.store.MarkRead(ctx, caller.UserID, ItemKindRequest, []string{id}, s.now().UTC())
+	return err
+}
+
+// MarkRequestUnread clears read_at on a request thread.
+func (s *Service) MarkRequestUnread(ctx context.Context, caller *Caller, id string) error {
+	if err := s.requireEnabled(); err != nil {
+		return err
+	}
+	if caller == nil || strings.TrimSpace(caller.UserID) == "" {
+		return NewError(http.StatusUnauthorized, "UNAUTHORIZED", "Authentication required")
+	}
+	if strings.TrimSpace(id) == "" {
+		return NewError(http.StatusBadRequest, "INVALID_REQUEST_ID", "request id is required")
+	}
+	_, err := s.store.MarkUnread(ctx, caller.UserID, ItemKindRequest, []string{id}, s.now().UTC())
+	return err
+}
+
+// PostCommentInput is the BFF input for POST /api/glink/requests/{id}/comments.
+type PostCommentInput struct {
+	Text     string   `json:"text"`
+	ImageIDs []string `json:"imageIds,omitempty"`
+}
+
+// CreateComment posts a comment on a request thread and marks it read for caller.
+func (s *Service) CreateComment(ctx context.Context, caller *Caller, requestID string, in PostCommentInput) (*Comment, error) {
+	if err := s.requireEnabled(); err != nil {
+		return nil, err
+	}
+	text := strings.TrimSpace(in.Text)
+	if text == "" {
+		return nil, NewError(http.StatusBadRequest, "TEXT_REQUIRED", "comment text is required")
+	}
+	if len(text) > 50000 {
+		return nil, NewError(http.StatusBadRequest, "TEXT_TOO_LONG", "comment text exceeds 50000 characters")
+	}
+	if len(in.ImageIDs) > 20 {
+		return nil, NewError(http.StatusBadRequest, "TOO_MANY_IMAGES", "at most 20 images are allowed per comment")
+	}
+
+	auth, err := s.resolveReportingAuth(ctx, caller, "", false)
+	if err != nil {
+		return nil, err
+	}
+
+	comment, err := s.client.CreateComment(ctx, requestID, CreateCommentInput{
+		Email:    auth.email,
+		Text:     text,
+		ImageIDs: in.ImageIDs,
+	}, auth.callOpts...)
+	if err != nil {
+		return nil, err
+	}
+
+	_, _ = s.store.MarkRead(ctx, caller.UserID, ItemKindRequest, []string{requestID}, s.now().UTC())
+	return comment, nil
+}
+
+// CloseRequest closes a caller's request thread.
+func (s *Service) CloseRequest(ctx context.Context, caller *Caller, requestID string) (*CloseReopenResponse, error) {
+	if err := s.requireEnabled(); err != nil {
+		return nil, err
+	}
+	auth, err := s.resolveReportingAuth(ctx, caller, "", false)
+	if err != nil {
+		return nil, err
+	}
+	return s.client.CloseRequest(ctx, requestID, auth.email, auth.callOpts...)
+}
+
+// ReopenRequest reopens a caller's request thread.
+func (s *Service) ReopenRequest(ctx context.Context, caller *Caller, requestID string) (*CloseReopenResponse, error) {
+	if err := s.requireEnabled(); err != nil {
+		return nil, err
+	}
+	auth, err := s.resolveReportingAuth(ctx, caller, "", false)
+	if err != nil {
+		return nil, err
+	}
+	return s.client.ReopenRequest(ctx, requestID, auth.email, auth.callOpts...)
+}
+
+// RequestUploadInput is the BFF input for POST /api/glink/uploads.
+type RequestUploadInput struct {
+	FileName   string `json:"fileName"`
+	FileType   string `json:"fileType"`
+	FileSize   int64  `json:"fileSize"`
+	EmailProof string `json:"emailProof,omitempty"`
+}
+
+// CreateUpload validates MIME type, file size, and rolling 24h per-user quota
+// before requesting a signed upload URL from Glink.
+func (s *Service) CreateUpload(ctx context.Context, caller *Caller, in RequestUploadInput) (*UploadResponse, error) {
+	if err := s.requireEnabled(); err != nil {
+		return nil, err
+	}
+	auth, err := s.resolveReportingAuth(ctx, caller, in.EmailProof, false)
+	if err != nil {
+		return nil, err
+	}
+
+	fileName := strings.TrimSpace(in.FileName)
+	if fileName == "" {
+		return nil, NewError(http.StatusBadRequest, "FILE_NAME_REQUIRED", "fileName is required")
+	}
+	fileType := strings.ToLower(strings.TrimSpace(in.FileType))
+	maxSize, ok := allowedUploadMaxBytes(fileType)
+	if !ok {
+		return nil, NewError(http.StatusBadRequest, "INVALID_FILE_TYPE", "Unsupported upload fileType")
+	}
+	if in.FileSize <= 0 {
+		return nil, NewError(http.StatusBadRequest, "INVALID_FILE_SIZE", "fileSize must be positive")
+	}
+	if in.FileSize > maxSize {
+		return nil, NewError(http.StatusRequestEntityTooLarge, "FILE_TOO_LARGE", "File exceeds maximum allowed size for its type")
+	}
+
+	allowed, _, err := s.store.ReserveUploadQuota(
+		ctx,
+		caller.UserID,
+		in.FileSize,
+		s.cfg.UploadQuotaBytes,
+		s.cfg.UploadQuotaWindow,
+		s.now().UTC(),
+	)
+	if err != nil {
+		return nil, err
+	}
+	if !allowed {
+		return nil, NewError(http.StatusTooManyRequests, "UPLOAD_QUOTA_EXCEEDED", "24-hour upload quota exceeded")
+	}
+
+	return s.client.CreateUpload(ctx, CreateUploadInput{
+		Email:    auth.email,
+		FileName: fileName,
+		FileType: fileType,
+		FileSize: in.FileSize,
+	}, auth.callOpts...)
+}
+
+// VerifyStart starts a 6-digit email OTP verification challenge for the
+// authenticated caller's own host email.
+func (s *Service) VerifyStart(ctx context.Context, caller *Caller) (*VerifyStartResponse, error) {
+	if err := s.requireEnabled(); err != nil {
+		return nil, err
+	}
+	if caller == nil || strings.TrimSpace(caller.UserID) == "" {
+		return nil, NewError(http.StatusUnauthorized, "UNAUTHORIZED", "Authentication required")
+	}
+	email := normalizeEmail(caller.Email)
+	if email == "" {
+		return nil, NewError(http.StatusBadRequest, "EMAIL_REQUIRED", "Account does not have an email address")
+	}
+	return s.client.VerifyStart(ctx, email, "report")
+}
+
+// VerifyConfirm confirms a 6-digit email OTP challenge for the caller's own
+// host email and persists the encrypted emailProof server-side so subsequent
+// requests work seamlessly across page reloads.
+func (s *Service) VerifyConfirm(ctx context.Context, caller *Caller, challengeID, code string) (*VerifyConfirmResponse, error) {
+	if err := s.requireEnabled(); err != nil {
+		return nil, err
+	}
+	if caller == nil || strings.TrimSpace(caller.UserID) == "" {
+		return nil, NewError(http.StatusUnauthorized, "UNAUTHORIZED", "Authentication required")
+	}
+	email := normalizeEmail(caller.Email)
+	if email == "" {
+		return nil, NewError(http.StatusBadRequest, "EMAIL_REQUIRED", "Account does not have an email address")
+	}
+	if strings.TrimSpace(challengeID) == "" || strings.TrimSpace(code) == "" {
+		return nil, NewError(http.StatusBadRequest, "INVALID_VERIFICATION_INPUT", "challengeId and code are required")
+	}
+
+	resp, err := s.client.VerifyConfirm(ctx, challengeID, email, code)
+	if err != nil {
+		return nil, err
+	}
+
+	if resp.Verified && strings.TrimSpace(resp.EmailProof) != "" {
+		if s.crypto == nil {
+			return nil, NewError(http.StatusServiceUnavailable, "ENCRYPTION_UNCONFIGURED", "Glink encryption secret is not configured")
+		}
+		enc, err := s.crypto.EncryptEmailProof(resp.EmailProof)
+		if err != nil {
+			return nil, err
+		}
+		proofEmail := normalizeEmail(resp.Email)
+		if proofEmail == "" {
+			proofEmail = email
+		}
+		if err := s.store.UpsertEmailProof(ctx, EmailProofRecord{
+			OwnerID:   caller.UserID,
+			Email:     proofEmail,
+			ProofEnc:  enc,
+			ExpiresAt: resp.ExpiresAt.UTC(),
+			UpdatedAt: s.now().UTC(),
+		}); err != nil {
+			return nil, err
+		}
+	}
+
+	return resp, nil
+}
+
+// UnlinkAccount removes the caller's linked Glink OAuth account.
+func (s *Service) UnlinkAccount(ctx context.Context, caller *Caller) error {
+	if caller == nil || strings.TrimSpace(caller.UserID) == "" {
+		return NewError(http.StatusUnauthorized, "UNAUTHORIZED", "Authentication required")
+	}
+	return s.store.DeleteAccountLink(ctx, caller.UserID)
+}
+
+// CreateClaimHandoff mints a 2-way claim handoff for verified unclaimed requests
+// associated with the caller's verified email.
+func (s *Service) CreateClaimHandoff(ctx context.Context, caller *Caller) (*ClaimHandoff, error) {
+	if err := s.requireEnabled(); err != nil {
+		return nil, err
+	}
+	if caller == nil || strings.TrimSpace(caller.UserID) == "" {
+		return nil, NewError(http.StatusUnauthorized, "UNAUTHORIZED", "Authentication required")
+	}
+
+	// Prefer the caller's host-verified email or verified OTP proof email for
+	// claiming guest requests created in this app; fall back to linked Glink email.
+	callerEmail := normalizeEmail(caller.Email)
+	var (
+		email string
+		opts  []CallOption
+	)
+	if caller.EmailVerified && callerEmail != "" {
+		email = callerEmail
+	} else if s.crypto != nil {
+		rec, err := s.store.GetEmailProof(ctx, caller.UserID)
+		if err != nil {
+			return nil, err
+		}
+		if rec != nil && rec.ExpiresAt.After(s.now().UTC()) {
+			proofEmail := normalizeEmail(rec.Email)
+			if proofEmail != "" && (callerEmail == "" || proofEmail == callerEmail) {
+				if plain, err := s.crypto.DecryptEmailProof(rec.ProofEnc); err == nil && strings.TrimSpace(plain) != "" {
+					email = proofEmail
+					opts = append(opts, WithEmailProof(plain))
+				}
+			}
+		}
+	}
+	if email == "" {
+		link, accessToken, err := s.resolveLinkedAccount(ctx, caller.UserID)
+		if err != nil {
+			return nil, err
+		}
+		if link != nil && accessToken != "" {
+			email = normalizeEmail(link.GlinkEmail)
+			opts = append(opts, WithBearerToken(accessToken))
+		}
+	}
+	if email == "" {
+		return nil, NewError(http.StatusForbidden, "EMAIL_NOT_VERIFIED", "Verified email is required to create a claim handoff")
+	}
+
+	return s.client.CreateClaimHandoff(ctx, ClaimHandoffInput{
+		Email:          email,
+		SourceApp:      s.cfg.SourceApp,
+		ExternalUserID: caller.UserID,
+	}, opts...)
+}
+
+// PreviewClaim previews claimable requests for handoffToken using the caller's
+// linked Glink OAuth account.
+func (s *Service) PreviewClaim(ctx context.Context, caller *Caller, handoffToken string) (*ClaimPreview, error) {
+	if err := s.requireEnabled(); err != nil {
+		return nil, err
+	}
+	if caller == nil || strings.TrimSpace(caller.UserID) == "" {
+		return nil, NewError(http.StatusUnauthorized, "UNAUTHORIZED", "Authentication required")
+	}
+	if strings.TrimSpace(handoffToken) == "" {
+		return nil, NewError(http.StatusBadRequest, "HANDOFF_TOKEN_REQUIRED", "handoffToken is required")
+	}
+	link, accessToken, err := s.resolveLinkedAccount(ctx, caller.UserID)
+	if err != nil {
+		return nil, err
+	}
+	if link == nil || accessToken == "" {
+		return nil, NewError(http.StatusForbidden, "GLINK_ACCOUNT_NOT_LINKED", "Connect your Glink account before previewing claims")
+	}
+	return s.client.PreviewClaim(ctx, handoffToken, WithBearerToken(accessToken))
+}
+
+// ConfirmClaim atomically claims and/or dismisses selected requests using the
+// caller's linked Glink OAuth account.
+func (s *Service) ConfirmClaim(ctx context.Context, caller *Caller, in ClaimConfirmInput) (*ClaimConfirmResult, error) {
+	if err := s.requireEnabled(); err != nil {
+		return nil, err
+	}
+	if caller == nil || strings.TrimSpace(caller.UserID) == "" {
+		return nil, NewError(http.StatusUnauthorized, "UNAUTHORIZED", "Authentication required")
+	}
+	if strings.TrimSpace(in.HandoffToken) == "" {
+		return nil, NewError(http.StatusBadRequest, "HANDOFF_TOKEN_REQUIRED", "handoffToken is required")
+	}
+	link, accessToken, err := s.resolveLinkedAccount(ctx, caller.UserID)
+	if err != nil {
+		return nil, err
+	}
+	if link == nil || accessToken == "" {
+		return nil, NewError(http.StatusForbidden, "GLINK_ACCOUNT_NOT_LINKED", "Connect your Glink account before confirming claims")
+	}
+	return s.client.ConfirmClaim(ctx, in, WithBearerToken(accessToken))
+}
+
+// GetEmbedURL builds a themed Glink embed URL, optionally minting a 10-minute
+// reporter session token for create-request embeds when caller is verified.
+func (s *Service) GetEmbedURL(ctx context.Context, caller *Caller, opts EmbedOptions, mintSession bool) (*EmbedURLResponse, error) {
+	if err := s.requireEnabled(); err != nil {
+		return nil, err
+	}
+	if caller == nil || strings.TrimSpace(caller.UserID) == "" {
+		return nil, NewError(http.StatusUnauthorized, "UNAUTHORIZED", "Authentication required")
+	}
+
+	var expiresAt *time.Time
+	if opts.Kind == EmbedKindCreateRequest && mintSession {
+		auth, err := s.resolveReportingAuth(ctx, caller, "", true)
+		if err != nil {
+			return nil, err
+		}
+		if auth.emailVerified && auth.email != "" {
+			sess, err := s.client.CreateReporterSession(ctx, ReporterSessionInput{
+				Email:        auth.email,
+				ActivationID: opts.ActivationID,
+			}, auth.callOpts...)
+			if err != nil {
+				return nil, err
+			}
+			opts.Token = sess.Token
+			exp := sess.ExpiresAt.UTC()
+			expiresAt = &exp
+		}
+	}
+
+	embedURL, err := BuildEmbedURL(s.cfg.BaseURL, s.cfg.Username, s.cfg.ProjectSlug, opts)
+	if err != nil {
+		return nil, NewError(http.StatusBadRequest, "INVALID_EMBED_OPTIONS", err.Error())
+	}
+	return &EmbedURLResponse{
+		URL:       embedURL,
+		ExpiresAt: expiresAt,
+	}, nil
+}
+
+func (s *Service) requireEnabled() error {
+	if !s.Enabled() {
+		return NewError(http.StatusServiceUnavailable, "GLINK_DISABLED", "Glink integration is not configured")
+	}
+	return nil
+}
+
+func isRequestUnread(lastOwnerActivityAt, readAt *time.Time) bool {
+	if lastOwnerActivityAt == nil {
+		return false
+	}
+	if readAt == nil {
+		return true
+	}
+	return lastOwnerActivityAt.After(*readAt)
+}
+
+func computeThreadOwnerActivity(thread *Thread) (*time.Time, *string) {
+	if thread == nil {
+		return nil, nil
+	}
+	var (
+		lastAt   *time.Time
+		lastKind string
+	)
+	for _, c := range thread.Comments {
+		if c.Author.Kind != CommentAuthorOwner {
+			continue
+		}
+		t := c.CreatedAt.UTC()
+		if lastAt == nil || t.After(*lastAt) || t.Equal(*lastAt) {
+			cp := t
+			lastAt = &cp
+			lastKind = OwnerActivityReply
+		}
+	}
+	for _, ev := range thread.Events {
+		if !ev.ByOwner {
+			continue
+		}
+		t := ev.CreatedAt.UTC()
+		if lastAt == nil || t.After(*lastAt) {
+			cp := t
+			lastAt = &cp
+			lastKind = OwnerActivityStatusChange
+		}
+	}
+	if lastAt == nil {
+		return nil, nil
+	}
+	k := lastKind
+	return lastAt, &k
+}
+
+func allowedUploadMaxBytes(mimeType string) (int64, bool) {
+	switch mimeType {
+	case "image/png", "image/jpeg", "image/gif", "image/webp", "image/avif":
+		return maxImageUploadBytes, true
+	case "video/mp4", "video/webm", "video/quicktime":
+		return maxVideoUploadBytes, true
+	default:
+		return 0, false
+	}
+}
+
+func normalizeEmail(email string) string {
+	return strings.ToLower(strings.TrimSpace(email))
+}
+
+func normalizeRoutePath(val, fallback string) string {
+	trimmed := strings.TrimSpace(val)
+	if trimmed == "" {
+		return fallback
+	}
+	if !strings.HasPrefix(trimmed, "/") {
+		trimmed = "/" + trimmed
+	}
+	if len(trimmed) > 1 {
+		trimmed = strings.TrimRight(trimmed, "/")
+	}
+	return trimmed
+}
