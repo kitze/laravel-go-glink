@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -38,7 +39,12 @@ type mockGlinkServer struct {
 	lastAuthHeader     string
 	lastEmailProof     string
 	lastCreateReqBody  map[string]any
+	lastOAuthRedirect  string
+	lastChangelogsLim  string
 	refreshCount       int
+	failUploads        bool
+	failRefresh        bool
+	failCategories     bool
 	expectedPKCEVerif  string
 	oauthAccessToken   string
 	oauthRefreshToken  string
@@ -107,13 +113,20 @@ func (m *mockGlinkServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodGet && r.URL.Path == "/api/external/categories":
 		m.categoriesHits.Add(1)
 		m.mu.Lock()
+		fail := m.failCategories
 		cats := append([]glink.Category(nil), m.categories...)
 		m.mu.Unlock()
+		if fail {
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte("<html><body>502 Bad Gateway WAF</body></html>"))
+			return
+		}
 		_ = json.NewEncoder(w).Encode(cats)
 
 	case r.Method == http.MethodGet && r.URL.Path == "/api/external/changelogs":
 		m.changelogsHits.Add(1)
 		m.mu.Lock()
+		m.lastChangelogsLim = r.URL.Query().Get("limit")
 		ch := append([]glink.Changelog(nil), m.changelogs...)
 		m.mu.Unlock()
 		_ = json.NewEncoder(w).Encode(ch)
@@ -196,6 +209,14 @@ func (m *mockGlinkServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(glink.CloseReopenResponse{ID: id, Closed: false})
 
 	case r.Method == http.MethodPost && r.URL.Path == "/api/external/uploads":
+		m.mu.Lock()
+		fail := m.failUploads
+		m.mu.Unlock()
+		if fail {
+			w.WriteHeader(http.StatusInternalServerError)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "r2 unavailable", "code": "UPLOAD_FAILED"})
+			return
+		}
 		_ = json.NewEncoder(w).Encode(glink.UploadResponse{
 			ImageID:   "img_1",
 			UploadURL: "https://r2.example.com/upload/img_1",
@@ -227,7 +248,7 @@ func (m *mockGlinkServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			Verified:   true,
 			Email:      body["email"],
 			EmailProof: "hmac_proof_for_" + body["email"],
-			ExpiresAt:  time.Date(2026, 12, 8, 20, 0, 0, 0, time.UTC),
+			ExpiresAt:  time.Now().UTC().Add(24 * time.Hour),
 		})
 
 	case r.Method == http.MethodPost && r.URL.Path == "/api/external/oauth/token":
@@ -243,6 +264,7 @@ func (m *mockGlinkServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			m.expectedPKCEVerif = body.CodeVerifier
+			m.lastOAuthRedirect = body.RedirectURI
 			_ = json.NewEncoder(w).Encode(glink.OAuthTokenResponse{
 				AccessToken:  m.oauthAccessToken,
 				RefreshToken: m.oauthRefreshToken,
@@ -258,7 +280,7 @@ func (m *mockGlinkServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 				},
 			})
 		case "refresh_token":
-			if body.RefreshToken != m.oauthRefreshToken {
+			if m.failRefresh || body.RefreshToken != m.oauthRefreshToken {
 				w.WriteHeader(http.StatusUnauthorized)
 				_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid refresh", "code": "INVALID_GRANT"})
 				return
@@ -337,33 +359,95 @@ func TestCryptoAndSafeReturnTo(t *testing.T) {
 	if _, err := glink.NewCrypto(""); !errors.Is(err, glink.ErrMissingEncryptionSecret) {
 		t.Fatalf("expected ErrMissingEncryptionSecret, got %v", err)
 	}
+	if _, err := glink.NewCrypto("too-short-secret"); !errors.Is(err, glink.ErrWeakEncryptionSecret) {
+		t.Fatalf("expected ErrWeakEncryptionSecret for <32 bytes, got %v", err)
+	}
 
 	c, err := glink.NewCrypto("super-secret-encryption-key-32-bytes-minimum")
 	if err != nil {
 		t.Fatalf("NewCrypto: %v", err)
 	}
+	// Secret trimming normalization: surrounding whitespace must derive the same key.
+	cTrimmed, err := glink.NewCrypto("  super-secret-encryption-key-32-bytes-minimum\n")
+	if err != nil {
+		t.Fatalf("NewCrypto trimmed: %v", err)
+	}
 
-	encTok, err := c.EncryptOAuthToken("access_token_xyz")
+	// Empty ownerID rejected.
+	if _, err := c.EncryptOAuthToken("", "tok"); !errors.Is(err, glink.ErrInvalidOwnerID) {
+		t.Fatalf("expected ErrInvalidOwnerID on EncryptOAuthToken, got %v", err)
+	}
+	if _, err := c.EncryptEmailProof("  ", "prf"); !errors.Is(err, glink.ErrInvalidOwnerID) {
+		t.Fatalf("expected ErrInvalidOwnerID on EncryptEmailProof, got %v", err)
+	}
+
+	encTok, err := c.EncryptOAuthToken("user_a", "access_token_xyz")
 	if err != nil {
 		t.Fatalf("EncryptOAuthToken: %v", err)
+	}
+	if !strings.HasPrefix(encTok, "v2:") {
+		t.Fatalf("expected v2: ciphertext prefix, got %q", encTok)
 	}
 	if strings.Contains(encTok, "access_token_xyz") {
 		t.Fatal("ciphertext must not contain plaintext")
 	}
-	decTok, err := c.DecryptOAuthToken(encTok)
+	decTok, err := cTrimmed.DecryptOAuthToken("user_a", encTok)
 	if err != nil || decTok != "access_token_xyz" {
 		t.Fatalf("DecryptOAuthToken = %q, %v", decTok, err)
 	}
 
+	// H2: Owner-bound AAD rejects cross-owner ciphertext swap!
+	if _, err := c.DecryptOAuthToken("user_b", encTok); !errors.Is(err, glink.ErrInvalidCiphertext) {
+		t.Fatalf("expected cross-owner OAuth decrypt to fail, got %v", err)
+	}
+
+	encProof, err := c.EncryptEmailProof("user_a", "proof_abc")
+	if err != nil {
+		t.Fatalf("EncryptEmailProof: %v", err)
+	}
+	if _, err := c.DecryptEmailProof("user_b", encProof); !errors.Is(err, glink.ErrInvalidCiphertext) {
+		t.Fatalf("expected cross-owner email proof decrypt to fail, got %v", err)
+	}
+
 	// Domain separation: OAuth token ciphertext must fail to decrypt as email proof.
-	if _, err := c.DecryptEmailProof(encTok); !errors.Is(err, glink.ErrInvalidCiphertext) {
+	if _, err := c.DecryptEmailProof("user_a", encTok); !errors.Is(err, glink.ErrInvalidCiphertext) {
 		t.Fatalf("expected domain-separation failure, got %v", err)
 	}
 
 	// Tampering detection.
 	tampered := encTok[:len(encTok)-2] + "AA"
-	if _, err := c.DecryptOAuthToken(tampered); err == nil {
+	if _, err := c.DecryptOAuthToken("user_a", tampered); err == nil {
 		t.Fatal("expected tampered ciphertext to fail")
+	}
+
+	// M5: OpenOAuthState enforces Exp inside Crypto and preserves RedirectURI.
+	expiredState, err := c.SealOAuthState(glink.OAuthStatePayload{
+		State:        "st_1",
+		CodeVerifier: "ver_1",
+		OwnerID:      "user_a",
+		RedirectURI:  "https://app.example.com/api/glink/account/callback",
+		Exp:          time.Now().UTC().Add(-time.Minute).Unix(),
+	})
+	if err != nil {
+		t.Fatalf("SealOAuthState expired: %v", err)
+	}
+	if _, err := c.OpenOAuthState(expiredState); !errors.Is(err, glink.ErrInvalidCiphertext) {
+		t.Fatalf("expected ErrInvalidCiphertext for expired OAuth state, got %v", err)
+	}
+
+	validState, err := c.SealOAuthState(glink.OAuthStatePayload{
+		State:        "st_2",
+		CodeVerifier: "ver_2",
+		OwnerID:      "user_a",
+		RedirectURI:  "https://app.example.com/api/glink/account/callback",
+		Exp:          time.Now().UTC().Add(5 * time.Minute).Unix(),
+	})
+	if err != nil {
+		t.Fatalf("SealOAuthState valid: %v", err)
+	}
+	opened, err := c.OpenOAuthState(validState)
+	if err != nil || opened.RedirectURI != "https://app.example.com/api/glink/account/callback" {
+		t.Fatalf("OpenOAuthState valid = %+v, err=%v", opened, err)
 	}
 
 	// PKCE S256 check.
@@ -438,6 +522,36 @@ func TestBuildEmbedURL(t *testing.T) {
 
 	if _, err := glink.BuildEmbedURL("https://glink.so", "kitze", "artisto", glink.EmbedOptions{Kind: glink.EmbedKindVersionSummary}); err == nil {
 		t.Fatal("expected error for missing version")
+	}
+
+	// M9: No double path-encoding (spaces encoded once as %20, never %2520).
+	spacedURL, err := glink.BuildEmbedURL("https://glink.so", "a b", "my slug", glink.EmbedOptions{Kind: glink.EmbedKindWidget})
+	if err != nil {
+		t.Fatalf("BuildEmbedURL spaced: %v", err)
+	}
+	if spacedURL != "https://glink.so/a%20b/my%20slug/widget" || strings.Contains(spacedURL, "%2520") {
+		t.Fatalf("expected single-encoded path, got %q", spacedURL)
+	}
+
+	// M9: Reject non-localhost http:// baseURL, allow localhost/127.0.0.1/[::1].
+	if _, err := glink.BuildEmbedURL("http://glink.so", "kitze", "artisto", glink.EmbedOptions{}); err == nil {
+		t.Fatal("expected error for non-localhost http baseURL")
+	}
+	for _, localBase := range []string{"http://localhost:3000", "http://127.0.0.1:8080", "http://[::1]:8080"} {
+		if _, err := glink.BuildEmbedURL(localBase, "kitze", "artisto", glink.EmbedOptions{}); err != nil {
+			t.Fatalf("expected localhost baseURL %q to succeed, got %v", localBase, err)
+		}
+	}
+
+	// Reject path traversal segments and invalid CSS BackgroundColor.
+	if _, err := glink.BuildEmbedURL("https://glink.so", "..", "artisto", glink.EmbedOptions{}); err == nil {
+		t.Fatal("expected error for '..' username segment")
+	}
+	if _, err := glink.BuildEmbedURL("https://glink.so", "kitze", "artisto", glink.EmbedOptions{BackgroundColor: "red; background:url(javascript:alert(1))"}); err == nil {
+		t.Fatal("expected error for invalid CSS backgroundColor")
+	}
+	if _, err := glink.BuildEmbedURL("https://glink.so", "kitze", "artisto", glink.EmbedOptions{BackgroundColor: "transparent"}); err != nil {
+		t.Fatalf("expected named color 'transparent' to succeed, got %v", err)
 	}
 }
 
@@ -611,6 +725,8 @@ func TestFullBFFWorkflowsSeenVsReadOAuthClaimQuotaAndOTP(t *testing.T) {
 		req := httptest.NewRequest(method, path, &buf)
 		if body != nil {
 			req.Header.Set("Content-Type", "application/json")
+		} else if method != http.MethodGet && method != http.MethodHead {
+			req.Header.Set("X-Requested-With", "fetch")
 		}
 		for _, ck := range cookies {
 			req.AddCookie(ck)
@@ -888,14 +1004,16 @@ func TestFullBFFWorkflowsSeenVsReadOAuthClaimQuotaAndOTP(t *testing.T) {
 		t.Fatalf("expected 403 LOGIN_CSRF_MISMATCH, got %d %s", rec.Code, rec.Body.String())
 	}
 
-	// Legitimate initiator finishes callback -> popup HTML with exact window.location.origin!
+	// Legitimate initiator finishes callback -> popup HTML with BOTH BroadcastChannel and exact window.location.origin!
 	currentCaller = &glink.Caller{UserID: "usr_verified", Email: "kitze@glink.so", EmailVerified: true}
 	rec = doReq(http.MethodGet, "/api/glink/account/callback?code=valid_auth_code&state="+url.QueryEscape(oauthState), nil, stateCookie)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("callback: %d %s", rec.Code, rec.Body.String())
 	}
 	htmlBody := rec.Body.String()
-	if !strings.Contains(htmlBody, "window.opener.postMessage") || !strings.Contains(htmlBody, "window.location.origin") || strings.Contains(htmlBody, `"*"`) || strings.Contains(htmlBody, `'*'`) {
+	if !strings.Contains(htmlBody, "BroadcastChannel") || !strings.Contains(htmlBody, `"glink:oauth"`) ||
+		!strings.Contains(htmlBody, "window.opener.postMessage") || !strings.Contains(htmlBody, "window.location.origin") ||
+		strings.Contains(htmlBody, `"*"`) || strings.Contains(htmlBody, `'*'`) {
 		t.Fatalf("unexpected popup HTML: %s", htmlBody)
 	}
 	mock.mu.Lock()
@@ -994,4 +1112,594 @@ func TestLaravelPackageRegistration(t *testing.T) {
 	if app == nil || pkg.Service() == nil {
 		t.Fatal("expected Laravel app and registered glink.Service")
 	}
+}
+
+func TestClientSecurityHardening(t *testing.T) {
+	// H1: Default http.Client refuses 3xx redirects so x-api-key and X-Glink-Email-Proof never leak!
+	var redirectTargetHit atomic.Bool
+	var leakedAPIKey, leakedProof string
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirectTargetHit.Store(true)
+		leakedAPIKey = r.Header.Get("x-api-key")
+		leakedProof = r.Header.Get("X-Glink-Email-Proof")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer targetSrv.Close()
+
+	redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, targetSrv.URL+"/stolen", http.StatusFound)
+	}))
+	defer redirectSrv.Close()
+
+	client := glink.NewClient(glink.ClientConfig{
+		BaseURL: redirectSrv.URL,
+		APIKey:  "glk_super_secret",
+	})
+	_, err := client.ListRequests(context.Background(), "u@example.com", "all", glink.WithEmailProof("proof_secret"))
+	if err == nil {
+		t.Fatal("expected 302 redirect to fail as non-2xx error")
+	}
+	if redirectTargetHit.Load() || leakedAPIKey != "" || leakedProof != "" {
+		t.Fatalf("redirect target must NEVER be followed or receive credentials (hit=%v key=%q proof=%q)", redirectTargetHit.Load(), leakedAPIKey, leakedProof)
+	}
+
+	// H4 + M8: Empty 200 body -> 502 GLINK_EMPTY_RESPONSE; missing required fields -> 502; HTML WAF error -> StatusText; JSON error capped at 512B.
+	edgeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/external/categories":
+			w.WriteHeader(http.StatusOK) // empty body!
+		case "/api/external/oauth/token":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"accessToken":"","refreshToken":"r"}`))
+		case "/api/external/requests":
+			if r.Method == http.MethodPost {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"id":"","title":"x"}`))
+				return
+			}
+			// Non-JSON HTML WAF error page
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte("<html><body><h1>Cloudflare WAF Blocked</h1>" + strings.Repeat("A", 4096) + "</body></html>"))
+		case "/api/external/verify/confirm":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"verified":true,"email":"a@b.com","emailProof":""}`))
+		case "/api/external/changelogs":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"error": strings.Repeat("E", 2000),
+				"code":  "BIG_ERR",
+			})
+		}
+	}))
+	defer edgeSrv.Close()
+
+	edgeClient := glink.NewClient(glink.ClientConfig{
+		BaseURL:  edgeSrv.URL,
+		APIKey:   "glk_secret",
+		CacheTTL: -1,
+	})
+	ctx := context.Background()
+
+	var ge *glink.GlinkError
+	if _, err := edgeClient.ListCategories(ctx); !errors.As(err, &ge) || ge.Status != http.StatusBadGateway || ge.Code != "GLINK_EMPTY_RESPONSE" {
+		t.Fatalf("expected 502 GLINK_EMPTY_RESPONSE on empty body, got %v", err)
+	}
+	if _, err := edgeClient.ExchangeOAuthToken(ctx, glink.OAuthTokenRequest{GrantType: "authorization_code"}); !errors.As(err, &ge) || ge.Code != "GLINK_INVALID_RESPONSE" {
+		t.Fatalf("expected GLINK_INVALID_RESPONSE for empty accessToken, got %v", err)
+	}
+	if _, err := edgeClient.CreateRequest(ctx, glink.CreateRequestInput{Title: "t", Content: "c"}); !errors.As(err, &ge) || ge.Code != "GLINK_INVALID_RESPONSE" {
+		t.Fatalf("expected GLINK_INVALID_RESPONSE for empty request ID, got %v", err)
+	}
+	if _, err := edgeClient.VerifyConfirm(ctx, "c1", "a@b.com", "123456"); !errors.As(err, &ge) || ge.Code != "GLINK_INVALID_RESPONSE" {
+		t.Fatalf("expected GLINK_INVALID_RESPONSE for empty emailProof, got %v", err)
+	}
+	if _, err := edgeClient.ListRequests(ctx, "a@b.com", "all"); !errors.As(err, &ge) || ge.Status != http.StatusForbidden || ge.Message != "Forbidden" || strings.Contains(ge.Message, "<html>") {
+		t.Fatalf("expected StatusText 'Forbidden' for non-JSON HTML error, got %+v", ge)
+	}
+	if _, err := edgeClient.ListChangelogs(ctx, 10); !errors.As(err, &ge) || len(ge.Message) != 512 {
+		t.Fatalf("expected JSON error message capped at 512 bytes, got len=%d err=%v", len(ge.Message), err)
+	}
+
+	// M1: Request ID path traversal rejected before any HTTP call.
+	for _, badID := range []string{"", "..", "../claim/confirm", "..%2Fclaim%2Fconfirm", "req/1", "a b", strings.Repeat("x", 129)} {
+		if _, err := edgeClient.GetThread(ctx, badID, ""); !errors.As(err, &ge) || ge.Code != "INVALID_REQUEST_ID" {
+			t.Fatalf("GetThread(%q) expected INVALID_REQUEST_ID, got %v", badID, err)
+		}
+		if _, err := edgeClient.CreateComment(ctx, badID, glink.CreateCommentInput{Text: "hi"}); !errors.As(err, &ge) || ge.Code != "INVALID_REQUEST_ID" {
+			t.Fatalf("CreateComment(%q) expected INVALID_REQUEST_ID, got %v", badID, err)
+		}
+		if _, err := edgeClient.CloseRequest(ctx, badID, ""); !errors.As(err, &ge) || ge.Code != "INVALID_REQUEST_ID" {
+			t.Fatalf("CloseRequest(%q) expected INVALID_REQUEST_ID, got %v", badID, err)
+		}
+	}
+
+	// Low: GetMe("") rejected locally without calling upstream.
+	if _, err := edgeClient.GetMe(ctx, "   "); !errors.As(err, &ge) || ge.Code != "MISSING_BEARER_TOKEN" {
+		t.Fatalf("expected MISSING_BEARER_TOKEN for empty GetMe token, got %v", err)
+	}
+}
+
+func TestClientSWRBackoffAndSingleflight(t *testing.T) {
+	mock, srv := newMockGlinkServer(t)
+	now := time.Date(2026, 12, 7, 20, 0, 0, 0, time.UTC)
+	var clockMu sync.Mutex
+	client := glink.NewClient(glink.ClientConfig{
+		BaseURL:              srv.URL,
+		APIKey:               mock.apiKey,
+		CacheTTL:             60 * time.Second,
+		StaleWhileRevalidate: 5 * time.Minute,
+		Now: func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
+		},
+	})
+
+	ctx := context.Background()
+	// Prime cache.
+	if _, err := client.ListCategories(ctx); err != nil {
+		t.Fatalf("prime categories: %v", err)
+	}
+	if mock.categoriesHits.Load() != 1 {
+		t.Fatalf("expected 1 hit, got %d", mock.categoriesHits.Load())
+	}
+
+	// Simulate outage during SWR window -> background refresh fails once, then backs off for CacheTTL!
+	mock.mu.Lock()
+	mock.failCategories = true
+	mock.mu.Unlock()
+
+	clockMu.Lock()
+	now = now.Add(90 * time.Second)
+	clockMu.Unlock()
+
+	if _, err := client.ListCategories(ctx); err != nil {
+		t.Fatalf("SWR stale hit should still succeed: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for mock.categoriesHits.Load() < 2 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	// Give refresh goroutine a moment to record backoff.
+	time.Sleep(30 * time.Millisecond)
+
+	// Calling 10 more times at the same timestamp must NOT hammer upstream!
+	for range 10 {
+		if _, err := client.ListCategories(ctx); err != nil {
+			t.Fatalf("backoff SWR hit: %v", err)
+		}
+	}
+	time.Sleep(30 * time.Millisecond)
+	if hits := mock.categoriesHits.Load(); hits != 2 {
+		t.Fatalf("expected backoff to prevent hammering upstream (2 hits), got %d", hits)
+	}
+}
+
+func TestMemoryStoreHardening(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 7, 20, 0, 0, 0, time.UTC)
+	store := glink.NewMemoryStore()
+	store.Now = func() time.Time { return now }
+
+	// H3: Empty ownerID rejected everywhere.
+	if _, err := store.GetItemStates(ctx, "", glink.ItemKindChangelog, []string{"a"}); !errors.Is(err, glink.ErrInvalidOwnerID) {
+		t.Fatalf("expected ErrInvalidOwnerID, got %v", err)
+	}
+	if _, err := store.MarkSeen(ctx, " ", glink.ItemKindChangelog, []string{"a"}, now); !errors.Is(err, glink.ErrInvalidOwnerID) {
+		t.Fatalf("expected ErrInvalidOwnerID, got %v", err)
+	}
+	if _, err := store.MarkRead(ctx, "", glink.ItemKindChangelog, []string{"a"}, now); !errors.Is(err, glink.ErrInvalidOwnerID) {
+		t.Fatalf("expected ErrInvalidOwnerID, got %v", err)
+	}
+	if _, err := store.MarkUnread(ctx, "", glink.ItemKindChangelog, []string{"a"}, now); !errors.Is(err, glink.ErrInvalidOwnerID) {
+		t.Fatalf("expected ErrInvalidOwnerID, got %v", err)
+	}
+	if _, err := store.GetAccountLink(ctx, ""); !errors.Is(err, glink.ErrInvalidOwnerID) {
+		t.Fatalf("expected ErrInvalidOwnerID, got %v", err)
+	}
+	if err := store.UpsertAccountLink(ctx, glink.AccountLink{OwnerID: ""}); !errors.Is(err, glink.ErrInvalidOwnerID) {
+		t.Fatalf("expected ErrInvalidOwnerID, got %v", err)
+	}
+	if err := store.DeleteAccountLink(ctx, ""); !errors.Is(err, glink.ErrInvalidOwnerID) {
+		t.Fatalf("expected ErrInvalidOwnerID, got %v", err)
+	}
+	if _, err := store.GetEmailProof(ctx, ""); !errors.Is(err, glink.ErrInvalidOwnerID) {
+		t.Fatalf("expected ErrInvalidOwnerID, got %v", err)
+	}
+	if err := store.UpsertEmailProof(ctx, glink.EmailProofRecord{OwnerID: ""}); !errors.Is(err, glink.ErrInvalidOwnerID) {
+		t.Fatalf("expected ErrInvalidOwnerID, got %v", err)
+	}
+	if err := store.DeleteEmailProof(ctx, ""); !errors.Is(err, glink.ErrInvalidOwnerID) {
+		t.Fatalf("expected ErrInvalidOwnerID, got %v", err)
+	}
+	if _, _, _, err := store.ReserveUploadQuota(ctx, "", 10, 100, time.Hour, now); !errors.Is(err, glink.ErrInvalidOwnerID) {
+		t.Fatalf("expected ErrInvalidOwnerID, got %v", err)
+	}
+	if err := store.ReleaseUploadQuota(ctx, "", 1); !errors.Is(err, glink.ErrInvalidOwnerID) {
+		t.Fatalf("expected ErrInvalidOwnerID, got %v", err)
+	}
+
+	// M2: Cap itemIDs at 500.
+	over := make([]string, 501)
+	for i := range over {
+		over[i] = fmt.Sprintf("id_%d", i)
+	}
+	if _, err := store.GetItemStates(ctx, "u1", glink.ItemKindChangelog, over); !errors.Is(err, glink.ErrTooManyItems) {
+		t.Fatalf("expected ErrTooManyItems, got %v", err)
+	}
+
+	// M3: Preserve original first-seen timestamp across MarkRead and repeated MarkSeen.
+	t0 := now
+	t1 := t0.Add(time.Minute)
+	t2 := t1.Add(time.Minute)
+	_, _ = store.MarkSeen(ctx, "u1", glink.ItemKindChangelog, []string{"c1"}, t0)
+	_, _ = store.MarkRead(ctx, "u1", glink.ItemKindChangelog, []string{"c1"}, t1)
+	_, _ = store.MarkSeen(ctx, "u1", glink.ItemKindChangelog, []string{"c1"}, t2)
+	states, err := store.GetItemStates(ctx, "u1", glink.ItemKindChangelog, []string{"c1"})
+	if err != nil || !states["c1"].SeenAt.Equal(t0) || !states["c1"].ReadAt.Equal(t1) {
+		t.Fatalf("expected first seen_at=t0 and read_at=t1, got %+v err=%v", states["c1"], err)
+	}
+
+	// M10: Expired email proof filtered out.
+	_ = store.UpsertEmailProof(ctx, glink.EmailProofRecord{
+		OwnerID:   "u1",
+		Email:     "u@example.com",
+		ProofEnc:  "enc",
+		ExpiresAt: now.Add(-time.Second),
+	})
+	if rec, err := store.GetEmailProof(ctx, "u1"); err != nil || rec != nil {
+		t.Fatalf("expected nil for expired proof, got %+v err=%v", rec, err)
+	}
+}
+
+func TestBFFSecurityFixesAndWireSync(t *testing.T) {
+	mock, srv := newMockGlinkServer(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	var clockMu sync.Mutex
+	getNow := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	store := glink.NewMemoryStore()
+	store.Now = getNow
+	caller := &glink.Caller{UserID: "usr_1", Email: "u@example.com", EmailVerified: true}
+
+	svc, err := glink.NewService(glink.Config{
+		BaseURL:           srv.URL,
+		APIKey:            mock.apiKey,
+		ProjectID:         "proj_1",
+		Username:          "kitze",
+		ProjectSlug:       "artisto",
+		SourceApp:         "artisto",
+		EncryptionSecret:  "bff-security-test-secret-at-least-32-bytes!",
+		PublicBaseURL:     "https://app.example.com",
+		UploadQuotaBytes:  1000,
+		UploadQuotaWindow: 24 * time.Hour,
+		Store:             store,
+		Now:               getNow,
+		ResolveIdentity: func(r *http.Request) (*glink.Caller, error) {
+			return caller, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	rt := routing.New()
+	glink.Mount(rt, svc)
+	webHandler, err := rt.Handler()
+	if err != nil {
+		t.Fatalf("rt.Handler: %v", err)
+	}
+	mounted := &web.Kernel{Handler: webHandler}
+
+	// 1. CSRF enforcement (C2 H1):
+	// (a) Missing X-Requested-With and non-JSON Content-Type -> 403 CSRF_REJECTED.
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/glink/changelogs/read", strings.NewReader(`{"ids":["chg_1"]}`))
+	req.Header.Set("Content-Type", "text/plain")
+	mounted.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "CSRF_REJECTED") {
+		t.Fatalf("expected 403 CSRF_REJECTED for text/plain form POST, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// (b) Sec-Fetch-Site: cross-site -> 403 CSRF_REJECTED even with JSON header!
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/glink/changelogs/read", strings.NewReader(`{"ids":["chg_1"]}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Sec-Fetch-Site", "cross-site")
+	mounted.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "CSRF_REJECTED") {
+		t.Fatalf("expected 403 CSRF_REJECTED for Sec-Fetch-Site: cross-site, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// (c) Mismatched Origin vs PublicBaseURL -> 403 CSRF_REJECTED.
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/glink/changelogs/read", strings.NewReader(`{"ids":["chg_1"]}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", "https://evil.example.com")
+	mounted.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "CSRF_REJECTED") {
+		t.Fatalf("expected 403 CSRF_REJECTED for Origin mismatch, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// (d) Valid same-origin JSON request succeeds!
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/glink/changelogs/read", strings.NewReader(`{"ids":["chg_1"]}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	req.Header.Set("Origin", "https://app.example.com")
+	mounted.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for valid same-origin POST, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 2. Wire sync: POST /changelogs/unread & POST /requests/{id}/unread!
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/glink/changelogs/unread", strings.NewReader(`{"ids":["chg_1"]}`))
+	req.Header.Set("Content-Type", "application/json")
+	mounted.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /changelogs/unread: %d %s", rec.Code, rec.Body.String())
+	}
+	states, _ := store.GetItemStates(context.Background(), "usr_1", glink.ItemKindChangelog, []string{"chg_1"})
+	if states["chg_1"].ReadAt != nil {
+		t.Fatalf("expected POST /changelogs/unread to clear read_at, got %+v", states["chg_1"])
+	}
+
+	// Setup a request thread with owner reply to test GET ?markRead=1 removal & POST /requests/{id}/unread.
+	ownerReplyAt := getNow().Add(time.Minute)
+	mock.mu.Lock()
+	mock.threads["req_1"] = &glink.Thread{
+		ID:          "req_1",
+		Title:       "Bug",
+		Content:     "Details",
+		CreatedAt:   getNow(),
+		UpdatedAt:   ownerReplyAt,
+		StatusLabel: "Open",
+		Comments: []glink.Comment{
+			{ID: "c1", Text: "Reply", CreatedAt: ownerReplyAt, Author: glink.CommentAuthor{Kind: glink.CommentAuthorOwner}},
+		},
+	}
+	mock.mu.Unlock()
+
+	// GET /requests/req_1?markRead=1 must NOT mark read (only seen)!
+	advance(2 * time.Minute)
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/api/glink/requests/req_1?markRead=1", nil)
+	mounted.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /requests/req_1?markRead=1: %d %s", rec.Code, rec.Body.String())
+	}
+	var th glink.ThreadWithState
+	_ = json.Unmarshal(rec.Body.Bytes(), &th)
+	if !th.Seen || th.Read || !th.Unread {
+		t.Fatalf("GET ?markRead=1 must NOT mark request read, got %+v", th)
+	}
+
+	// POST /requests/req_1/read then POST /requests/req_1/unread.
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/glink/requests/req_1/read", nil)
+	req.Header.Set("X-Requested-With", "fetch")
+	mounted.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /requests/req_1/read: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/glink/requests/req_1/unread", nil)
+	req.Header.Set("X-Requested-With", "fetch")
+	mounted.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /requests/req_1/unread: %d %s", rec.Code, rec.Body.String())
+	}
+	reqStates, _ := store.GetItemStates(context.Background(), "usr_1", glink.ItemKindRequest, []string{"req_1"})
+	if reqStates["req_1"].ReadAt != nil {
+		t.Fatalf("expected POST /requests/req_1/unread to clear read_at, got %+v", reqStates["req_1"])
+	}
+
+	// 3. Wire sync: GET /embed-url?kind=create-request&authenticated=0 does NOT mint session token!
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/api/glink/embed-url?kind=create-request&authenticated=0", nil)
+	mounted.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("embed-url authenticated=0: %d %s", rec.Code, rec.Body.String())
+	}
+	var embedResp glink.EmbedURLResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &embedResp)
+	if strings.Contains(embedResp.URL, "token=") || embedResp.ExpiresAt != nil {
+		t.Fatalf("expected no minted token with authenticated=0, got %+v", embedResp)
+	}
+
+	// 4. M4/M8: Clamp ?limit=-5 and ?limit=9999 to 1..100, and cap mark-seen ids at 100.
+	rec = httptest.NewRecorder()
+	mounted.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/glink/changelogs?limit=-5", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("changelogs limit=-5: %d", rec.Code)
+	}
+	mock.mu.Lock()
+	if mock.lastChangelogsLim != "1" {
+		t.Fatalf("expected limit=-5 clamped to 1, got %q", mock.lastChangelogsLim)
+	}
+	mock.mu.Unlock()
+
+	rec = httptest.NewRecorder()
+	mounted.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/glink/changelogs?limit=9999", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("changelogs limit=9999: %d", rec.Code)
+	}
+	mock.mu.Lock()
+	if mock.lastChangelogsLim != "100" {
+		t.Fatalf("expected limit=9999 clamped to 100, got %q", mock.lastChangelogsLim)
+	}
+	mock.mu.Unlock()
+
+	manyIDs := make([]string, 101)
+	for i := range manyIDs {
+		manyIDs[i] = fmt.Sprintf("chg_%d", i)
+	}
+	bodyBytes, _ := json.Marshal(map[string]any{"ids": manyIDs})
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/glink/changelogs/read", bytes.NewReader(bodyBytes))
+	req.Header.Set("Content-Type", "application/json")
+	mounted.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "TOO_MANY_IDS") {
+		t.Fatalf("expected 400 TOO_MANY_IDS for 101 ids, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 5. H4: Upload quota refund when upstream CreateUpload fails!
+	mock.mu.Lock()
+	mock.failUploads = true
+	mock.mu.Unlock()
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/glink/uploads", strings.NewReader(`{"fileName":"a.png","fileType":"image/png","fileSize":900}`))
+	req.Header.Set("Content-Type", "application/json")
+	mounted.ServeHTTP(rec, req)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected upstream 500 failure, got %d", rec.Code)
+	}
+	// Restore upstream -> retry with 900 bytes MUST succeed (quota was refunded, not permanently debited)!
+	mock.mu.Lock()
+	mock.failUploads = false
+	mock.mu.Unlock()
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/glink/uploads", strings.NewReader(`{"fileName":"a.png","fileType":"image/png","fileSize":900}`))
+	req.Header.Set("Content-Type", "application/json")
+	mounted.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 after quota refund on upstream failure, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 6. H2: Dead OAuth refresh link cleanup on upstream 401 INVALID_GRANT!
+	cryptoHelper, _ := glink.NewCrypto("bff-security-test-secret-at-least-32-bytes!")
+	accEnc, _ := cryptoHelper.EncryptOAuthToken("usr_1", "old_acc")
+	refEnc, _ := cryptoHelper.EncryptOAuthToken("usr_1", "dead_refresh")
+	_ = store.UpsertAccountLink(context.Background(), glink.AccountLink{
+		OwnerID:         "usr_1",
+		GlinkUserID:     "gu_dead",
+		GlinkEmail:      "dead@glink.so",
+		AccessTokenEnc:  accEnc,
+		RefreshTokenEnc: refEnc,
+		TokenExpiresAt:  getNow().Add(-time.Minute), // expired -> triggers refresh
+		LinkedAt:        getNow().Add(-time.Hour),
+		UpdatedAt:       getNow().Add(-time.Hour),
+	})
+	mock.mu.Lock()
+	mock.failRefresh = true
+	mock.mu.Unlock()
+
+	// GET /status degrades cleanly AND deletes the dead account link!
+	rec = httptest.NewRecorder()
+	mounted.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/glink/status", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status with dead refresh token: %d %s", rec.Code, rec.Body.String())
+	}
+	if link, err := store.GetAccountLink(context.Background(), "usr_1"); err != nil || link != nil {
+		t.Fatalf("expected dead account link to be deleted after 401 refresh failure, got %+v err=%v", link, err)
+	}
+
+	// 7. M5/M6: Popup HTML on MISSING_OAUTH_STATE / INVALID_OAUTH_STATE when ?popup=1 + error message cap & escaping!
+	rec = httptest.NewRecorder()
+	mounted.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/glink/account/callback?popup=1", nil))
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Header().Get("Content-Type"), "text/html") || !strings.Contains(rec.Body.String(), "BroadcastChannel") {
+		t.Fatalf("expected popup HTML on MISSING_OAUTH_STATE with ?popup=1, got %d ct=%q body=%s", rec.Code, rec.Header().Get("Content-Type"), rec.Body.String())
+	}
+
+	// Test OAuth popup error message capping (200 chars) & </script> + \u2028 escaping.
+	rec = httptest.NewRecorder()
+	mounted.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/glink/account/connect?popup=1", nil))
+	var ck *http.Cookie
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == glink.DefaultOAuthCookieName {
+			ck = c
+		}
+	}
+	longErr := "</script>\u2028" + strings.Repeat("X", 400)
+	cbReq := httptest.NewRequest(http.MethodGet, "/api/glink/account/callback?error=access_denied&error_description="+url.QueryEscape(longErr), nil)
+	cbReq.AddCookie(ck)
+	rec = httptest.NewRecorder()
+	mounted.ServeHTTP(rec, cbReq)
+	bodyHTML := rec.Body.String()
+	if strings.Contains(bodyHTML, "</script>\u2028") || strings.Contains(bodyHTML, strings.Repeat("X", 250)) {
+		t.Fatalf("expected escaped & <=200-char capped popup error HTML, got %s", bodyHTML)
+	}
+	if !strings.Contains(bodyHTML, `\u003c/script`) {
+		t.Fatalf("expected '<' escaped as \\u003c in popup HTML, got %s", bodyHTML)
+	}
+
+	// 8. M9: Strict email proof matching — empty caller.Email MUST NOT reuse stored proof!
+	proofEnc, _ := cryptoHelper.EncryptEmailProof("usr_empty_email", "proof_secret")
+	_ = store.UpsertEmailProof(context.Background(), glink.EmailProofRecord{
+		OwnerID:   "usr_empty_email",
+		Email:     "old@example.com",
+		ProofEnc:  proofEnc,
+		ExpiresAt: getNow().Add(time.Hour),
+	})
+	caller = &glink.Caller{UserID: "usr_empty_email", Email: "", EmailVerified: false}
+	rec = httptest.NewRecorder()
+	mounted.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/glink/status", nil))
+	var st glink.StatusResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &st)
+	if st.EmailVerified || st.CanReport {
+		t.Fatalf("empty caller.Email must NEVER reuse stored email proof, got %+v", st)
+	}
+
+	// 9. H3: callbackURL ignores X-Forwarded-Host / X-Forwarded-Proto by default (TrustProxyHeaders=false)
+	// and seals RedirectURI into OAuthStatePayload!
+	noBaseSvc, err := glink.NewService(glink.Config{
+		BaseURL:          srv.URL,
+		APIKey:           mock.apiKey,
+		ProjectID:        "proj_1",
+		EncryptionSecret: "no-public-base-url-secret-32-bytes-min!",
+		Now:              getNow,
+		ResolveIdentity: func(r *http.Request) (*glink.Caller, error) {
+			return &glink.Caller{UserID: "usr_proxy", Email: "p@example.com", EmailVerified: true}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewService no PublicBaseURL: %v", err)
+	}
+	connectReq := httptest.NewRequest(http.MethodGet, "http://realhost.internal/api/glink/account/connect", nil)
+	connectReq.Header.Set("X-Forwarded-Host", "evil.attacker.com")
+	connectReq.Header.Set("X-Forwarded-Proto", "https")
+	rec = httptest.NewRecorder()
+	noBaseSvc.Handler().ServeHTTP(rec, connectReq)
+	if rec.Code != http.StatusFound {
+		t.Fatalf("connect: %d %s", rec.Code, rec.Body.String())
+	}
+	authLoc, _ := url.Parse(rec.Header().Get("Location"))
+	gotRedirectURI := authLoc.Query().Get("redirect_uri")
+	if gotRedirectURI != "http://realhost.internal/api/glink/account/callback" {
+		t.Fatalf("expected X-Forwarded-* ignored when TrustProxyHeaders=false, got redirect_uri=%q", gotRedirectURI)
+	}
+	var proxyCookie *http.Cookie
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == glink.DefaultOAuthCookieName {
+			proxyCookie = c
+		}
+	}
+	if proxyCookie == nil || proxyCookie.Secure {
+		t.Fatalf("expected Secure=false when TLS=nil and TrustProxyHeaders=false, got %+v", proxyCookie)
+	}
+	// On callback, even if Host header changes, the sealed RedirectURI from /connect is reused!
+	cbReq2 := httptest.NewRequest(http.MethodGet, "http://spoofed.host/api/glink/account/callback?code=valid_auth_code&state="+url.QueryEscape(authLoc.Query().Get("state")), nil)
+	cbReq2.AddCookie(proxyCookie)
+	rec = httptest.NewRecorder()
+	noBaseSvc.Handler().ServeHTTP(rec, cbReq2)
+	if rec.Code != http.StatusFound {
+		t.Fatalf("callback with sealed redirect_uri: %d %s", rec.Code, rec.Body.String())
+	}
+	mock.mu.Lock()
+	if mock.lastOAuthRedirect != "http://realhost.internal/api/glink/account/callback" {
+		t.Fatalf("expected sealed RedirectURI reused on callback, got %q", mock.lastOAuthRedirect)
+	}
+	mock.mu.Unlock()
 }

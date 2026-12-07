@@ -14,21 +14,26 @@ import (
 	"io"
 	"net/url"
 	"strings"
+	"time"
 )
 
 const (
-	cipherVersionPrefix = "v1:"
+	cipherVersionPrefix = "v2:"
 
 	hkdfInfoOAuthTokens = "laravel-go-glink:oauth-tokens:v1"
 	hkdfInfoEmailProofs = "laravel-go-glink:email-proofs:v1"
 	hkdfInfoOAuthState  = "laravel-go-glink:oauth-state-cookie:v1"
+	minEncryptionSecret = 32
 )
 
 var (
 	// ErrMissingEncryptionSecret is returned when an operation requires
 	// Config.EncryptionSecret to be set.
 	ErrMissingEncryptionSecret = errors.New("glink: encryption secret is required")
-	// ErrInvalidCiphertext is returned when decrypting malformed or tampered ciphertext.
+	// ErrWeakEncryptionSecret is returned when Config.EncryptionSecret is shorter
+	// than 32 bytes after trimming whitespace.
+	ErrWeakEncryptionSecret = errors.New("glink: encryption secret must be at least 32 bytes")
+	// ErrInvalidCiphertext is returned when decrypting malformed, expired, or tampered ciphertext.
 	ErrInvalidCiphertext = errors.New("glink: invalid or tampered ciphertext")
 )
 
@@ -42,11 +47,16 @@ type Crypto struct {
 }
 
 // NewCrypto creates a Crypto helper derived from secret via HKDF-SHA256.
+// The secret is trimmed of surrounding whitespace and must be at least 32 bytes.
 func NewCrypto(secret string) (*Crypto, error) {
-	if strings.TrimSpace(secret) == "" {
+	trimmed := strings.TrimSpace(secret)
+	if trimmed == "" {
 		return nil, ErrMissingEncryptionSecret
 	}
-	secretBytes := []byte(secret)
+	if len(trimmed) < minEncryptionSecret {
+		return nil, ErrWeakEncryptionSecret
+	}
+	secretBytes := []byte(trimmed)
 
 	oauthAEAD, err := deriveAES256GCM(secretBytes, hkdfInfoOAuthTokens)
 	if err != nil {
@@ -113,36 +123,54 @@ func openString(aead cipher.AEAD, ciphertext string, aad []byte) (string, error)
 	return string(plain), nil
 }
 
-// EncryptOAuthToken encrypts an OAuth access or refresh token for storage at rest.
-func (c *Crypto) EncryptOAuthToken(plaintext string) (string, error) {
+// EncryptOAuthToken encrypts an OAuth access or refresh token bound to ownerID
+// via AES-GCM associated data so ciphertexts cannot be swapped across users.
+func (c *Crypto) EncryptOAuthToken(ownerID, plaintext string) (string, error) {
 	if c == nil {
 		return "", ErrMissingEncryptionSecret
 	}
-	return sealString(c.oauthTokenAEAD, plaintext, []byte(hkdfInfoOAuthTokens))
+	if err := validateOwnerID(ownerID); err != nil {
+		return "", err
+	}
+	return sealString(c.oauthTokenAEAD, plaintext, ownerAAD(hkdfInfoOAuthTokens, ownerID))
 }
 
-// DecryptOAuthToken decrypts an encrypted OAuth token.
-func (c *Crypto) DecryptOAuthToken(ciphertext string) (string, error) {
+// DecryptOAuthToken decrypts an encrypted OAuth token bound to ownerID.
+func (c *Crypto) DecryptOAuthToken(ownerID, ciphertext string) (string, error) {
 	if c == nil {
 		return "", ErrMissingEncryptionSecret
 	}
-	return openString(c.oauthTokenAEAD, ciphertext, []byte(hkdfInfoOAuthTokens))
+	if err := validateOwnerID(ownerID); err != nil {
+		return "", err
+	}
+	return openString(c.oauthTokenAEAD, ciphertext, ownerAAD(hkdfInfoOAuthTokens, ownerID))
 }
 
-// EncryptEmailProof encrypts a verified email challenge proof token for storage at rest.
-func (c *Crypto) EncryptEmailProof(plaintext string) (string, error) {
+// EncryptEmailProof encrypts a verified email challenge proof token bound to
+// ownerID via AES-GCM associated data.
+func (c *Crypto) EncryptEmailProof(ownerID, plaintext string) (string, error) {
 	if c == nil {
 		return "", ErrMissingEncryptionSecret
 	}
-	return sealString(c.emailProofAEAD, plaintext, []byte(hkdfInfoEmailProofs))
+	if err := validateOwnerID(ownerID); err != nil {
+		return "", err
+	}
+	return sealString(c.emailProofAEAD, plaintext, ownerAAD(hkdfInfoEmailProofs, ownerID))
 }
 
-// DecryptEmailProof decrypts a stored email challenge proof token.
-func (c *Crypto) DecryptEmailProof(ciphertext string) (string, error) {
+// DecryptEmailProof decrypts a stored email challenge proof token bound to ownerID.
+func (c *Crypto) DecryptEmailProof(ownerID, ciphertext string) (string, error) {
 	if c == nil {
 		return "", ErrMissingEncryptionSecret
 	}
-	return openString(c.emailProofAEAD, ciphertext, []byte(hkdfInfoEmailProofs))
+	if err := validateOwnerID(ownerID); err != nil {
+		return "", err
+	}
+	return openString(c.emailProofAEAD, ciphertext, ownerAAD(hkdfInfoEmailProofs, ownerID))
+}
+
+func ownerAAD(info, ownerID string) []byte {
+	return []byte(info + "\x00" + ownerID)
 }
 
 // OAuthStatePayload is sealed inside the HttpOnly OAuth state cookie during
@@ -151,6 +179,7 @@ type OAuthStatePayload struct {
 	State        string `json:"state"`
 	CodeVerifier string `json:"code_verifier"`
 	OwnerID      string `json:"owner_id"`
+	RedirectURI  string `json:"redirect_uri,omitempty"`
 	ReturnTo     string `json:"return_to,omitempty"`
 	Popup        bool   `json:"popup,omitempty"`
 	Exp          int64  `json:"exp"`
@@ -169,8 +198,15 @@ func (c *Crypto) SealOAuthState(payload OAuthStatePayload) (string, error) {
 	return sealString(c.oauthStateAEAD, string(raw), []byte(hkdfInfoOAuthState))
 }
 
-// OpenOAuthState decrypts and verifies a sealed OAuth state cookie value.
+// OpenOAuthState decrypts, verifies, and checks expiration of a sealed OAuth
+// state cookie value against the current time.
 func (c *Crypto) OpenOAuthState(cookieValue string) (*OAuthStatePayload, error) {
+	return c.OpenOAuthStateAt(cookieValue, time.Now())
+}
+
+// OpenOAuthStateAt decrypts, verifies, and checks expiration of a sealed OAuth
+// state cookie value against now.
+func (c *Crypto) OpenOAuthStateAt(cookieValue string, now time.Time) (*OAuthStatePayload, error) {
 	if c == nil {
 		return nil, ErrMissingEncryptionSecret
 	}
@@ -180,6 +216,9 @@ func (c *Crypto) OpenOAuthState(cookieValue string) (*OAuthStatePayload, error) 
 	}
 	var payload OAuthStatePayload
 	if err := json.Unmarshal([]byte(plain), &payload); err != nil {
+		return nil, ErrInvalidCiphertext
+	}
+	if payload.Exp <= 0 || payload.Exp < now.UTC().Unix() {
 		return nil, ErrInvalidCiphertext
 	}
 	return &payload, nil

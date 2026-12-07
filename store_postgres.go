@@ -25,7 +25,7 @@ func NewPostgresStore(db *sql.DB) (*PostgresStore, error) {
 
 const autoMigrateSQL = `
 CREATE TABLE IF NOT EXISTS glink_item_states (
-	owner_id TEXT NOT NULL,
+	owner_id TEXT NOT NULL CHECK (owner_id <> '' AND btrim(owner_id) <> ''),
 	kind TEXT NOT NULL CHECK (kind IN ('changelog', 'request')),
 	item_id TEXT NOT NULL,
 	seen_at TIMESTAMPTZ,
@@ -38,7 +38,7 @@ CREATE INDEX IF NOT EXISTS idx_glink_item_states_owner_kind
 	ON glink_item_states (owner_id, kind);
 
 CREATE TABLE IF NOT EXISTS glink_account_links (
-	owner_id TEXT PRIMARY KEY,
+	owner_id TEXT PRIMARY KEY CHECK (owner_id <> '' AND btrim(owner_id) <> ''),
 	glink_user_id TEXT NOT NULL,
 	glink_username TEXT NOT NULL DEFAULT '',
 	glink_name TEXT NOT NULL DEFAULT '',
@@ -52,7 +52,7 @@ CREATE TABLE IF NOT EXISTS glink_account_links (
 );
 
 CREATE TABLE IF NOT EXISTS glink_email_proofs (
-	owner_id TEXT PRIMARY KEY,
+	owner_id TEXT PRIMARY KEY CHECK (owner_id <> '' AND btrim(owner_id) <> ''),
 	email TEXT NOT NULL,
 	proof_enc TEXT NOT NULL,
 	expires_at TIMESTAMPTZ NOT NULL,
@@ -61,7 +61,7 @@ CREATE TABLE IF NOT EXISTS glink_email_proofs (
 
 CREATE TABLE IF NOT EXISTS glink_upload_quotas (
 	id BIGSERIAL PRIMARY KEY,
-	owner_id TEXT NOT NULL,
+	owner_id TEXT NOT NULL CHECK (owner_id <> '' AND btrim(owner_id) <> ''),
 	bytes BIGINT NOT NULL CHECK (bytes >= 0),
 	created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -81,10 +81,16 @@ func (p *PostgresStore) AutoMigrate(ctx context.Context) error {
 }
 
 func (p *PostgresStore) GetItemStates(ctx context.Context, ownerID, kind string, itemIDs []string) (map[string]ItemState, error) {
+	if err := validateOwnerID(ownerID); err != nil {
+		return nil, err
+	}
 	if !isValidItemKind(kind) {
 		return nil, fmt.Errorf("glink: invalid item kind %q", kind)
 	}
-	ids := dedupeNonEmptyIDs(itemIDs)
+	ids, err := prepareStoreItemIDs(itemIDs)
+	if err != nil {
+		return nil, err
+	}
 	out := make(map[string]ItemState, len(ids))
 	if len(ids) == 0 {
 		return out, nil
@@ -137,89 +143,93 @@ func (p *PostgresStore) GetItemStates(ctx context.Context, ownerID, kind string,
 }
 
 func (p *PostgresStore) MarkSeen(ctx context.Context, ownerID, kind string, itemIDs []string, at time.Time) (int, error) {
+	if err := validateOwnerID(ownerID); err != nil {
+		return 0, err
+	}
 	if !isValidItemKind(kind) {
 		return 0, fmt.Errorf("glink: invalid item kind %q", kind)
 	}
-	ids := dedupeNonEmptyIDs(itemIDs)
+	ids, err := prepareStoreItemIDs(itemIDs)
+	if err != nil {
+		return 0, err
+	}
 	if len(ids) == 0 {
 		return 0, nil
 	}
 	ts := at.UTC()
 
-	tx, err := p.db.BeginTx(ctx, nil)
-	if err != nil {
-		return 0, fmt.Errorf("glink: mark seen begin tx: %w", err)
+	args := make([]any, 0, len(ids)+3)
+	args = append(args, ownerID, kind, ts)
+	values := make([]string, len(ids))
+	for i, id := range ids {
+		args = append(args, id)
+		values[i] = fmt.Sprintf("($1, $2, $%d, $3, NULL, $3)", i+4)
 	}
-	defer func() { _ = tx.Rollback() }()
 
-	stmt, err := tx.PrepareContext(ctx, `
+	query := fmt.Sprintf(`
 		INSERT INTO glink_item_states (owner_id, kind, item_id, seen_at, read_at, updated_at)
-		VALUES ($1, $2, $3, $4, NULL, $4)
+		VALUES %s
 		ON CONFLICT (owner_id, kind, item_id) DO UPDATE
-		SET seen_at = EXCLUDED.seen_at,
+		SET seen_at = COALESCE(glink_item_states.seen_at, EXCLUDED.seen_at),
 		    updated_at = EXCLUDED.updated_at
-	`)
-	if err != nil {
-		return 0, fmt.Errorf("glink: mark seen prepare: %w", err)
-	}
-	defer stmt.Close()
+	`, strings.Join(values, ", "))
 
-	for _, id := range ids {
-		if _, err := stmt.ExecContext(ctx, ownerID, kind, id, ts); err != nil {
-			return 0, fmt.Errorf("glink: mark seen exec: %w", err)
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return 0, fmt.Errorf("glink: mark seen commit: %w", err)
+	if _, err := p.db.ExecContext(ctx, query, args...); err != nil {
+		return 0, fmt.Errorf("glink: mark seen exec: %w", err)
 	}
 	return len(ids), nil
 }
 
 func (p *PostgresStore) MarkRead(ctx context.Context, ownerID, kind string, itemIDs []string, at time.Time) (int, error) {
+	if err := validateOwnerID(ownerID); err != nil {
+		return 0, err
+	}
 	if !isValidItemKind(kind) {
 		return 0, fmt.Errorf("glink: invalid item kind %q", kind)
 	}
-	ids := dedupeNonEmptyIDs(itemIDs)
+	ids, err := prepareStoreItemIDs(itemIDs)
+	if err != nil {
+		return 0, err
+	}
 	if len(ids) == 0 {
 		return 0, nil
 	}
 	ts := at.UTC()
 
-	tx, err := p.db.BeginTx(ctx, nil)
-	if err != nil {
-		return 0, fmt.Errorf("glink: mark read begin tx: %w", err)
+	args := make([]any, 0, len(ids)+3)
+	args = append(args, ownerID, kind, ts)
+	values := make([]string, len(ids))
+	for i, id := range ids {
+		args = append(args, id)
+		values[i] = fmt.Sprintf("($1, $2, $%d, $3, $3, $3)", i+4)
 	}
-	defer func() { _ = tx.Rollback() }()
 
-	stmt, err := tx.PrepareContext(ctx, `
+	query := fmt.Sprintf(`
 		INSERT INTO glink_item_states (owner_id, kind, item_id, seen_at, read_at, updated_at)
-		VALUES ($1, $2, $3, $4, $4, $4)
+		VALUES %s
 		ON CONFLICT (owner_id, kind, item_id) DO UPDATE
-		SET seen_at = EXCLUDED.seen_at,
+		SET seen_at = COALESCE(glink_item_states.seen_at, EXCLUDED.seen_at),
 		    read_at = EXCLUDED.read_at,
 		    updated_at = EXCLUDED.updated_at
-	`)
-	if err != nil {
-		return 0, fmt.Errorf("glink: mark read prepare: %w", err)
-	}
-	defer stmt.Close()
+	`, strings.Join(values, ", "))
 
-	for _, id := range ids {
-		if _, err := stmt.ExecContext(ctx, ownerID, kind, id, ts); err != nil {
-			return 0, fmt.Errorf("glink: mark read exec: %w", err)
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return 0, fmt.Errorf("glink: mark read commit: %w", err)
+	if _, err := p.db.ExecContext(ctx, query, args...); err != nil {
+		return 0, fmt.Errorf("glink: mark read exec: %w", err)
 	}
 	return len(ids), nil
 }
 
 func (p *PostgresStore) MarkUnread(ctx context.Context, ownerID, kind string, itemIDs []string, at time.Time) (int, error) {
+	if err := validateOwnerID(ownerID); err != nil {
+		return 0, err
+	}
 	if !isValidItemKind(kind) {
 		return 0, fmt.Errorf("glink: invalid item kind %q", kind)
 	}
-	ids := dedupeNonEmptyIDs(itemIDs)
+	ids, err := prepareStoreItemIDs(itemIDs)
+	if err != nil {
+		return 0, err
+	}
 	if len(ids) == 0 {
 		return 0, nil
 	}
@@ -248,6 +258,9 @@ func (p *PostgresStore) MarkUnread(ctx context.Context, ownerID, kind string, it
 }
 
 func (p *PostgresStore) GetAccountLink(ctx context.Context, ownerID string) (*AccountLink, error) {
+	if err := validateOwnerID(ownerID); err != nil {
+		return nil, err
+	}
 	var link AccountLink
 	err := p.db.QueryRowContext(ctx, `
 		SELECT owner_id, glink_user_id, glink_username, glink_name, glink_email,
@@ -281,6 +294,9 @@ func (p *PostgresStore) GetAccountLink(ctx context.Context, ownerID string) (*Ac
 }
 
 func (p *PostgresStore) UpsertAccountLink(ctx context.Context, link AccountLink) error {
+	if err := validateOwnerID(link.OwnerID); err != nil {
+		return err
+	}
 	now := time.Now().UTC()
 	linkedAt := link.LinkedAt.UTC()
 	if link.LinkedAt.IsZero() {
@@ -327,6 +343,9 @@ func (p *PostgresStore) UpsertAccountLink(ctx context.Context, link AccountLink)
 }
 
 func (p *PostgresStore) DeleteAccountLink(ctx context.Context, ownerID string) error {
+	if err := validateOwnerID(ownerID); err != nil {
+		return err
+	}
 	_, err := p.db.ExecContext(ctx, `DELETE FROM glink_account_links WHERE owner_id = $1`, ownerID)
 	if err != nil {
 		return fmt.Errorf("glink: delete account link: %w", err)
@@ -335,11 +354,14 @@ func (p *PostgresStore) DeleteAccountLink(ctx context.Context, ownerID string) e
 }
 
 func (p *PostgresStore) GetEmailProof(ctx context.Context, ownerID string) (*EmailProofRecord, error) {
+	if err := validateOwnerID(ownerID); err != nil {
+		return nil, err
+	}
 	var rec EmailProofRecord
 	err := p.db.QueryRowContext(ctx, `
 		SELECT owner_id, email, proof_enc, expires_at, updated_at
 		FROM glink_email_proofs
-		WHERE owner_id = $1
+		WHERE owner_id = $1 AND expires_at > NOW()
 	`, ownerID).Scan(&rec.OwnerID, &rec.Email, &rec.ProofEnc, &rec.ExpiresAt, &rec.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -353,6 +375,9 @@ func (p *PostgresStore) GetEmailProof(ctx context.Context, ownerID string) (*Ema
 }
 
 func (p *PostgresStore) UpsertEmailProof(ctx context.Context, rec EmailProofRecord) error {
+	if err := validateOwnerID(rec.OwnerID); err != nil {
+		return err
+	}
 	updatedAt := rec.UpdatedAt.UTC()
 	if rec.UpdatedAt.IsZero() {
 		updatedAt = time.Now().UTC()
@@ -373,6 +398,9 @@ func (p *PostgresStore) UpsertEmailProof(ctx context.Context, rec EmailProofReco
 }
 
 func (p *PostgresStore) DeleteEmailProof(ctx context.Context, ownerID string) error {
+	if err := validateOwnerID(ownerID); err != nil {
+		return err
+	}
 	_, err := p.db.ExecContext(ctx, `DELETE FROM glink_email_proofs WHERE owner_id = $1`, ownerID)
 	if err != nil {
 		return fmt.Errorf("glink: delete email proof: %w", err)
@@ -380,45 +408,66 @@ func (p *PostgresStore) DeleteEmailProof(ctx context.Context, ownerID string) er
 	return nil
 }
 
-func (p *PostgresStore) ReserveUploadQuota(ctx context.Context, ownerID string, bytes, limitBytes int64, window time.Duration, now time.Time) (bool, int64, error) {
+func (p *PostgresStore) ReserveUploadQuota(ctx context.Context, ownerID string, bytes, limitBytes int64, window time.Duration, now time.Time) (bool, int64, int64, error) {
+	if err := validateOwnerID(ownerID); err != nil {
+		return false, 0, 0, err
+	}
 	if bytes < 0 || limitBytes < 0 {
-		return false, 0, fmt.Errorf("glink: invalid upload quota parameters")
+		return false, 0, 0, fmt.Errorf("glink: invalid upload quota parameters")
 	}
 	ts := now.UTC()
 	cutoff := ts.Add(-window)
 
 	tx, err := p.db.BeginTx(ctx, nil)
 	if err != nil {
-		return false, 0, fmt.Errorf("glink: upload quota begin tx: %w", err)
+		return false, 0, 0, fmt.Errorf("glink: upload quota begin tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
 	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, "glink_upload_quota:"+ownerID); err != nil {
-		return false, 0, fmt.Errorf("glink: upload quota advisory lock: %w", err)
+		return false, 0, 0, fmt.Errorf("glink: upload quota advisory lock: %w", err)
 	}
 
 	if _, err := tx.ExecContext(ctx, `DELETE FROM glink_upload_quotas WHERE owner_id = $1 AND created_at < $2`, ownerID, cutoff); err != nil {
-		return false, 0, fmt.Errorf("glink: upload quota prune: %w", err)
+		return false, 0, 0, fmt.Errorf("glink: upload quota prune: %w", err)
 	}
 
 	var used int64
 	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(SUM(bytes), 0) FROM glink_upload_quotas WHERE owner_id = $1 AND created_at >= $2`, ownerID, cutoff).Scan(&used); err != nil {
-		return false, 0, fmt.Errorf("glink: upload quota sum: %w", err)
+		return false, 0, 0, fmt.Errorf("glink: upload quota sum: %w", err)
 	}
 
 	if used+bytes > limitBytes {
 		if err := tx.Commit(); err != nil {
-			return false, used, fmt.Errorf("glink: upload quota commit prune: %w", err)
+			return false, used, 0, fmt.Errorf("glink: upload quota commit prune: %w", err)
 		}
-		return false, used, nil
+		return false, used, 0, nil
 	}
 
-	if _, err := tx.ExecContext(ctx, `INSERT INTO glink_upload_quotas (owner_id, bytes, created_at) VALUES ($1, $2, $3)`, ownerID, bytes, ts); err != nil {
-		return false, 0, fmt.Errorf("glink: upload quota insert: %w", err)
+	var reservationID int64
+	if err := tx.QueryRowContext(ctx, `
+		INSERT INTO glink_upload_quotas (owner_id, bytes, created_at)
+		VALUES ($1, $2, $3)
+		RETURNING id
+	`, ownerID, bytes, ts).Scan(&reservationID); err != nil {
+		return false, 0, 0, fmt.Errorf("glink: upload quota insert: %w", err)
 	}
 
 	if err := tx.Commit(); err != nil {
-		return false, 0, fmt.Errorf("glink: upload quota commit: %w", err)
+		return false, 0, 0, fmt.Errorf("glink: upload quota commit: %w", err)
 	}
-	return true, used + bytes, nil
+	return true, used + bytes, reservationID, nil
+}
+
+func (p *PostgresStore) ReleaseUploadQuota(ctx context.Context, ownerID string, reservationID int64) error {
+	if err := validateOwnerID(ownerID); err != nil {
+		return err
+	}
+	if reservationID <= 0 {
+		return nil
+	}
+	if _, err := p.db.ExecContext(ctx, `DELETE FROM glink_upload_quotas WHERE id = $1 AND owner_id = $2`, reservationID, ownerID); err != nil {
+		return fmt.Errorf("glink: release upload quota: %w", err)
+	}
+	return nil
 }

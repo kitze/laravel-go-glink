@@ -9,22 +9,36 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
+
+	"golang.org/x/sync/singleflight"
 )
 
 const (
-	defaultClientTimeout       = 15 * time.Second
-	defaultCacheTTL            = 60 * time.Second
-	defaultStaleWhileReval     = 5 * time.Minute
-	defaultClientUserAgent     = "laravel-go-glink/0.1"
-	maxErrorResponseBodyBytes  = 64 * 1024
-	maxResponseBodyBytes       = 16 * 1024 * 1024
-	defaultChangelogFetchLimit = 20
+	defaultClientTimeout         = 15 * time.Second
+	defaultCacheTTL              = 60 * time.Second
+	defaultStaleWhileReval       = 5 * time.Minute
+	defaultClientUserAgent       = "laravel-go-glink/0.1"
+	maxErrorResponseBodyBytes    = 64 * 1024
+	maxUpstreamErrorMessageBytes = 512
+	maxResponseBodyBytes         = 16 * 1024 * 1024
+	defaultChangelogFetchLimit   = 100
 )
+
+var validRequestIDRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+
+func validateRequestID(id string) error {
+	if !validRequestIDRe.MatchString(id) {
+		return NewError(http.StatusBadRequest, "INVALID_REQUEST_ID", "Invalid request id")
+	}
+	return nil
+}
 
 // ClientConfig configures a Glink External API HTTP client.
 type ClientConfig struct {
@@ -74,6 +88,7 @@ type cacheEntry[T any] struct {
 	value      T
 	fetchedAt  time.Time
 	refreshing bool
+	retryAfter time.Time
 }
 
 // Client is a typed HTTP client for Glink's /api/external/* endpoints.
@@ -89,6 +104,8 @@ type Client struct {
 	userAgent  string
 	now        func() time.Time
 
+	sf singleflight.Group
+
 	cacheMu         sync.RWMutex
 	cacheGen        uint64
 	categoriesCache *cacheEntry[[]Category]
@@ -103,7 +120,14 @@ func NewClient(cfg ClientConfig) *Client {
 	}
 	httpClient := cfg.HTTPClient
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: defaultClientTimeout}
+		httpClient = &http.Client{
+			Timeout: defaultClientTimeout,
+			// Never follow 3xx redirects automatically so x-api-key and
+			// X-Glink-Email-Proof cannot leak to a redirected host.
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
 	}
 	ttl := cfg.CacheTTL
 	if ttl == 0 {
@@ -150,10 +174,32 @@ func (c *Client) InvalidateCache() {
 
 // ListCategories returns the project's request categories (cached with SWR).
 func (c *Client) ListCategories(ctx context.Context) ([]Category, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if c.cacheTTL > 0 {
 		now := c.now()
-		c.cacheMu.Lock()
+		// Fast RLock path for fresh hits and in-backoff / in-flight SWR hits.
+		c.cacheMu.RLock()
 		entry := c.categoriesCache
+		if entry != nil {
+			age := now.Sub(entry.fetchedAt)
+			if age < c.cacheTTL {
+				out := slices.Clone(entry.value)
+				c.cacheMu.RUnlock()
+				return out, nil
+			}
+			if c.swrWindow > 0 && age < c.cacheTTL+c.swrWindow && (entry.refreshing || now.Before(entry.retryAfter)) {
+				out := slices.Clone(entry.value)
+				c.cacheMu.RUnlock()
+				return out, nil
+			}
+		}
+		c.cacheMu.RUnlock()
+
+		// Upgrade to write lock only if we may need to kick off a background refresh.
+		c.cacheMu.Lock()
+		entry = c.categoriesCache
 		if entry != nil {
 			age := now.Sub(entry.fetchedAt)
 			if age < c.cacheTTL {
@@ -163,7 +209,7 @@ func (c *Client) ListCategories(ctx context.Context) ([]Category, error) {
 			}
 			if c.swrWindow > 0 && age < c.cacheTTL+c.swrWindow {
 				out := slices.Clone(entry.value)
-				if !entry.refreshing {
+				if !entry.refreshing && !now.Before(entry.retryAfter) {
 					entry.refreshing = true
 					gen := c.cacheGen
 					go c.refreshCategoriesAsync(gen)
@@ -176,21 +222,36 @@ func (c *Client) ListCategories(ctx context.Context) ([]Category, error) {
 	}
 
 	gen := c.currentCacheGen()
-	cats, err := c.fetchCategories(ctx)
-	if err != nil {
-		return nil, err
+	sfKey := fmt.Sprintf("categories:%d", gen)
+	ch := c.sf.DoChan(sfKey, func() (any, error) {
+		fetchCtx, cancel := context.WithTimeout(context.Background(), defaultClientTimeout)
+		defer cancel()
+		return c.fetchCategories(fetchCtx)
+	})
+
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		cats := res.Val.([]Category)
+		if c.cacheTTL > 0 {
+			c.storeCategoriesCache(gen, cats)
+		}
+		return slices.Clone(cats), nil
 	}
-	if c.cacheTTL > 0 {
-		c.storeCategoriesCache(gen, cats)
-	}
-	return slices.Clone(cats), nil
 }
 
 func (c *Client) refreshCategoriesAsync(gen uint64) {
-	ctx, cancel := context.WithTimeout(context.Background(), defaultClientTimeout)
-	defer cancel()
+	sfKey := fmt.Sprintf("categories:%d", gen)
+	val, err, _ := c.sf.Do(sfKey, func() (any, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), defaultClientTimeout)
+		defer cancel()
+		return c.fetchCategories(ctx)
+	})
 
-	cats, err := c.fetchCategories(ctx)
 	c.cacheMu.Lock()
 	defer c.cacheMu.Unlock()
 	if c.cacheGen != gen {
@@ -199,9 +260,11 @@ func (c *Client) refreshCategoriesAsync(gen uint64) {
 	if err != nil {
 		if c.categoriesCache != nil {
 			c.categoriesCache.refreshing = false
+			c.categoriesCache.retryAfter = c.now().Add(c.cacheTTL)
 		}
 		return
 	}
+	cats := val.([]Category)
 	c.categoriesCache = &cacheEntry[[]Category]{
 		value:     slices.Clone(cats),
 		fetchedAt: c.now(),
@@ -232,14 +295,36 @@ func (c *Client) fetchCategories(ctx context.Context) ([]Category, error) {
 }
 
 // ListChangelogs returns published public changelogs (cached with SWR).
-// limit is clamped to 1..100 (default 20).
+// limit is clamped to 1..100 (default 100).
 func (c *Client) ListChangelogs(ctx context.Context, limit int) ([]Changelog, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	limit = clampChangelogLimit(limit)
 
 	if c.cacheTTL > 0 {
 		now := c.now()
-		c.cacheMu.Lock()
+		// Fast RLock path for fresh hits and in-backoff / in-flight SWR hits.
+		c.cacheMu.RLock()
 		entry := c.changelogsCache[limit]
+		if entry != nil {
+			age := now.Sub(entry.fetchedAt)
+			if age < c.cacheTTL {
+				out := cloneChangelogs(entry.value)
+				c.cacheMu.RUnlock()
+				return out, nil
+			}
+			if c.swrWindow > 0 && age < c.cacheTTL+c.swrWindow && (entry.refreshing || now.Before(entry.retryAfter)) {
+				out := cloneChangelogs(entry.value)
+				c.cacheMu.RUnlock()
+				return out, nil
+			}
+		}
+		c.cacheMu.RUnlock()
+
+		// Upgrade to write lock only if we may need to kick off a background refresh.
+		c.cacheMu.Lock()
+		entry = c.changelogsCache[limit]
 		if entry != nil {
 			age := now.Sub(entry.fetchedAt)
 			if age < c.cacheTTL {
@@ -249,7 +334,7 @@ func (c *Client) ListChangelogs(ctx context.Context, limit int) ([]Changelog, er
 			}
 			if c.swrWindow > 0 && age < c.cacheTTL+c.swrWindow {
 				out := cloneChangelogs(entry.value)
-				if !entry.refreshing {
+				if !entry.refreshing && !now.Before(entry.retryAfter) {
 					entry.refreshing = true
 					gen := c.cacheGen
 					go c.refreshChangelogsAsync(gen, limit)
@@ -262,21 +347,36 @@ func (c *Client) ListChangelogs(ctx context.Context, limit int) ([]Changelog, er
 	}
 
 	gen := c.currentCacheGen()
-	items, err := c.fetchChangelogs(ctx, limit)
-	if err != nil {
-		return nil, err
+	sfKey := fmt.Sprintf("changelogs:%d:%d", gen, limit)
+	ch := c.sf.DoChan(sfKey, func() (any, error) {
+		fetchCtx, cancel := context.WithTimeout(context.Background(), defaultClientTimeout)
+		defer cancel()
+		return c.fetchChangelogs(fetchCtx, limit)
+	})
+
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		items := res.Val.([]Changelog)
+		if c.cacheTTL > 0 {
+			c.storeChangelogsCache(gen, limit, items)
+		}
+		return cloneChangelogs(items), nil
 	}
-	if c.cacheTTL > 0 {
-		c.storeChangelogsCache(gen, limit, items)
-	}
-	return cloneChangelogs(items), nil
 }
 
 func (c *Client) refreshChangelogsAsync(gen uint64, limit int) {
-	ctx, cancel := context.WithTimeout(context.Background(), defaultClientTimeout)
-	defer cancel()
+	sfKey := fmt.Sprintf("changelogs:%d:%d", gen, limit)
+	val, err, _ := c.sf.Do(sfKey, func() (any, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), defaultClientTimeout)
+		defer cancel()
+		return c.fetchChangelogs(ctx, limit)
+	})
 
-	items, err := c.fetchChangelogs(ctx, limit)
 	c.cacheMu.Lock()
 	defer c.cacheMu.Unlock()
 	if c.cacheGen != gen {
@@ -285,9 +385,11 @@ func (c *Client) refreshChangelogsAsync(gen uint64, limit int) {
 	if err != nil {
 		if entry := c.changelogsCache[limit]; entry != nil {
 			entry.refreshing = false
+			entry.retryAfter = c.now().Add(c.cacheTTL)
 		}
 		return
 	}
+	items := val.([]Changelog)
 	c.changelogsCache[limit] = &cacheEntry[[]Changelog]{
 		value:     cloneChangelogs(items),
 		fetchedAt: c.now(),
@@ -342,6 +444,9 @@ func (c *Client) CreateRequest(ctx context.Context, req CreateRequestInput, opts
 	if err := c.doJSON(ctx, http.MethodPost, "/api/external/requests", req, &out, opts...); err != nil {
 		return nil, err
 	}
+	if strings.TrimSpace(out.ID) == "" {
+		return nil, NewError(http.StatusBadGateway, "GLINK_INVALID_RESPONSE", "Missing request id in Glink response")
+	}
 	return &out, nil
 }
 
@@ -371,8 +476,8 @@ func (c *Client) ListRequests(ctx context.Context, email, status string, opts ..
 
 // GetThread fetches a full request thread by ID. Never cached.
 func (c *Client) GetThread(ctx context.Context, id, email string, opts ...CallOption) (*Thread, error) {
-	if strings.TrimSpace(id) == "" {
-		return nil, NewError(http.StatusBadRequest, "INVALID_REQUEST_ID", "request id is required")
+	if err := validateRequestID(id); err != nil {
+		return nil, err
 	}
 	path := "/api/external/requests/" + url.PathEscape(id)
 	if e := strings.TrimSpace(email); e != "" {
@@ -388,8 +493,8 @@ func (c *Client) GetThread(ctx context.Context, id, email string, opts ...CallOp
 
 // CreateComment posts a reply comment on an existing request thread.
 func (c *Client) CreateComment(ctx context.Context, requestID string, req CreateCommentInput, opts ...CallOption) (*Comment, error) {
-	if strings.TrimSpace(requestID) == "" {
-		return nil, NewError(http.StatusBadRequest, "INVALID_REQUEST_ID", "request id is required")
+	if err := validateRequestID(requestID); err != nil {
+		return nil, err
 	}
 	path := "/api/external/requests/" + url.PathEscape(requestID) + "/comments"
 	var out Comment
@@ -411,8 +516,8 @@ func (c *Client) ReopenRequest(ctx context.Context, requestID, email string, opt
 }
 
 func (c *Client) toggleRequestClosed(ctx context.Context, requestID, email, action string, opts ...CallOption) (*CloseReopenResponse, error) {
-	if strings.TrimSpace(requestID) == "" {
-		return nil, NewError(http.StatusBadRequest, "INVALID_REQUEST_ID", "request id is required")
+	if err := validateRequestID(requestID); err != nil {
+		return nil, err
 	}
 	body := map[string]string{}
 	if e := strings.TrimSpace(email); e != "" {
@@ -464,6 +569,9 @@ func (c *Client) VerifyConfirm(ctx context.Context, challengeID, email, code str
 	if err := c.doJSON(ctx, http.MethodPost, "/api/external/verify/confirm", body, &out); err != nil {
 		return nil, err
 	}
+	if out.Verified && strings.TrimSpace(out.EmailProof) == "" {
+		return nil, NewError(http.StatusBadGateway, "GLINK_INVALID_RESPONSE", "Missing emailProof in Glink verification response")
+	}
 	return &out, nil
 }
 
@@ -514,13 +622,20 @@ func (c *Client) ExchangeOAuthToken(ctx context.Context, req OAuthTokenRequest) 
 	if err := c.doJSON(ctx, http.MethodPost, "/api/external/oauth/token", req, &out); err != nil {
 		return nil, err
 	}
+	if strings.TrimSpace(out.AccessToken) == "" {
+		return nil, NewError(http.StatusBadGateway, "GLINK_INVALID_RESPONSE", "Missing accessToken in Glink OAuth response")
+	}
 	return &out, nil
 }
 
 // GetMe returns the authenticated Glink user profile for bearerToken.
 func (c *Client) GetMe(ctx context.Context, bearerToken string) (*GlinkAccountProfile, error) {
+	tok := strings.TrimSpace(bearerToken)
+	if tok == "" {
+		return nil, NewError(http.StatusUnauthorized, "MISSING_BEARER_TOKEN", "Bearer token is required")
+	}
 	var out GlinkAccountProfile
-	if err := c.doJSON(ctx, http.MethodGet, "/api/external/me", nil, &out, WithBearerToken(bearerToken)); err != nil {
+	if err := c.doJSON(ctx, http.MethodGet, "/api/external/me", nil, &out, WithBearerToken(tok)); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -575,15 +690,18 @@ func (c *Client) doJSON(ctx context.Context, method, path string, reqBody any, r
 		return parseGlinkError(resp.StatusCode, raw)
 	}
 
-	if respBody == nil || resp.StatusCode == http.StatusNoContent {
+	if respBody == nil {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return nil
+	}
+	if resp.StatusCode == http.StatusNoContent {
+		return NewError(http.StatusBadGateway, "GLINK_EMPTY_RESPONSE", "Empty response from Glink")
 	}
 
 	dec := json.NewDecoder(io.LimitReader(resp.Body, maxResponseBodyBytes))
 	if err := dec.Decode(respBody); err != nil {
 		if errors.Is(err, io.EOF) {
-			return nil
+			return NewError(http.StatusBadGateway, "GLINK_EMPTY_RESPONSE", "Empty response from Glink")
 		}
 		return fmt.Errorf("glink: decode response %s %s: %w", method, path, err)
 	}
@@ -591,28 +709,48 @@ func (c *Client) doJSON(ctx context.Context, method, path string, reqBody any, r
 }
 
 func parseGlinkError(status int, raw []byte) *GlinkError {
+	fallback := http.StatusText(status)
+	if fallback == "" {
+		fallback = "Upstream error"
+	}
+
 	var parsed struct {
 		Error   string `json:"error"`
 		Message string `json:"message"`
 		Code    string `json:"code"`
 	}
-	_ = json.Unmarshal(raw, &parsed)
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return &GlinkError{
+			Status:  status,
+			Message: fallback,
+		}
+	}
 
 	msg := strings.TrimSpace(parsed.Error)
 	if msg == "" {
 		msg = strings.TrimSpace(parsed.Message)
 	}
 	if msg == "" {
-		msg = strings.TrimSpace(string(raw))
+		msg = fallback
 	}
-	if msg == "" {
-		msg = http.StatusText(status)
-	}
+	msg = truncateUTF8Bytes(msg, maxUpstreamErrorMessageBytes)
+	code := truncateUTF8Bytes(strings.TrimSpace(parsed.Code), 128)
 	return &GlinkError{
 		Status:  status,
-		Code:    strings.TrimSpace(parsed.Code),
+		Code:    code,
 		Message: msg,
 	}
+}
+
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	n := maxBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 func clampChangelogLimit(limit int) int {

@@ -3,6 +3,8 @@ package glink_test
 import (
 	"context"
 	"database/sql"
+	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"strings"
@@ -60,9 +62,44 @@ func TestPostgresStoreIntegration(t *testing.T) {
 		}
 	}
 
-	t0 := time.Date(2026, 12, 7, 20, 0, 0, 0, time.UTC)
+	t0 := time.Now().UTC().Truncate(time.Second)
 
-	// 1. Seen vs manual Read vs Unread transitions.
+	// 0. H3: Empty ownerID rejected by Go methods AND Postgres CHECK constraints; M2: >500 items rejected.
+	if _, err := store.GetItemStates(ctx, "", glink.ItemKindChangelog, []string{"chg_1"}); !errors.Is(err, glink.ErrInvalidOwnerID) {
+		t.Fatalf("expected ErrInvalidOwnerID on GetItemStates, got %v", err)
+	}
+	if _, err := store.MarkSeen(ctx, "   ", glink.ItemKindChangelog, []string{"chg_1"}, t0); !errors.Is(err, glink.ErrInvalidOwnerID) {
+		t.Fatalf("expected ErrInvalidOwnerID on MarkSeen, got %v", err)
+	}
+	if err := store.UpsertAccountLink(ctx, glink.AccountLink{OwnerID: ""}); !errors.Is(err, glink.ErrInvalidOwnerID) {
+		t.Fatalf("expected ErrInvalidOwnerID on UpsertAccountLink, got %v", err)
+	}
+	if err := store.UpsertEmailProof(ctx, glink.EmailProofRecord{OwnerID: ""}); !errors.Is(err, glink.ErrInvalidOwnerID) {
+		t.Fatalf("expected ErrInvalidOwnerID on UpsertEmailProof, got %v", err)
+	}
+	if _, _, _, err := store.ReserveUploadQuota(ctx, "", 10, 100, time.Hour, t0); !errors.Is(err, glink.ErrInvalidOwnerID) {
+		t.Fatalf("expected ErrInvalidOwnerID on ReserveUploadQuota, got %v", err)
+	}
+	if err := store.ReleaseUploadQuota(ctx, "", 1); !errors.Is(err, glink.ErrInvalidOwnerID) {
+		t.Fatalf("expected ErrInvalidOwnerID on ReleaseUploadQuota, got %v", err)
+	}
+	// Verify DB-level CHECK constraint rejects empty owner_id directly.
+	if _, err := db.ExecContext(ctx, `INSERT INTO glink_item_states (owner_id, kind, item_id) VALUES ('', 'changelog', 'x')`); err == nil {
+		t.Fatal("expected Postgres CHECK constraint to reject empty owner_id")
+	}
+
+	tooMany := make([]string, 501)
+	for i := range tooMany {
+		tooMany[i] = fmt.Sprintf("item_%d", i)
+	}
+	if _, err := store.GetItemStates(ctx, "owner_1", glink.ItemKindChangelog, tooMany); !errors.Is(err, glink.ErrTooManyItems) {
+		t.Fatalf("expected ErrTooManyItems on GetItemStates, got %v", err)
+	}
+	if _, err := store.MarkSeen(ctx, "owner_1", glink.ItemKindChangelog, tooMany, t0); !errors.Is(err, glink.ErrTooManyItems) {
+		t.Fatalf("expected ErrTooManyItems on MarkSeen, got %v", err)
+	}
+
+	// 1. Seen vs manual Read vs Unread transitions, preserving original first-seen timestamp (M3).
 	n, err := store.MarkSeen(ctx, "owner_1", glink.ItemKindChangelog, []string{"chg_1", "chg_2"}, t0)
 	if err != nil || n != 2 {
 		t.Fatalf("MarkSeen = %d, %v", n, err)
@@ -71,8 +108,8 @@ func TestPostgresStoreIntegration(t *testing.T) {
 	if err != nil || len(states) != 2 {
 		t.Fatalf("GetItemStates after seen: %+v, err=%v", states, err)
 	}
-	if states["chg_1"].SeenAt == nil || states["chg_1"].ReadAt != nil {
-		t.Fatalf("MarkSeen must set seen_at and leave read_at nil: %+v", states["chg_1"])
+	if states["chg_1"].SeenAt == nil || !states["chg_1"].SeenAt.Equal(t0) || states["chg_1"].ReadAt != nil {
+		t.Fatalf("MarkSeen must set seen_at=t0 and leave read_at nil: %+v", states["chg_1"])
 	}
 
 	t1 := t0.Add(time.Minute)
@@ -80,37 +117,43 @@ func TestPostgresStoreIntegration(t *testing.T) {
 		t.Fatalf("MarkRead = %d, %v", n, err)
 	}
 	states, _ = store.GetItemStates(ctx, "owner_1", glink.ItemKindChangelog, []string{"chg_1", "chg_2"})
-	if states["chg_1"].ReadAt == nil || !states["chg_1"].ReadAt.Equal(t1) || states["chg_2"].ReadAt != nil {
-		t.Fatalf("MarkRead mismatch: %+v", states)
+	if states["chg_1"].ReadAt == nil || !states["chg_1"].ReadAt.Equal(t1) || !states["chg_1"].SeenAt.Equal(t0) || states["chg_2"].ReadAt != nil {
+		t.Fatalf("MarkRead must advance read_at=t1 and preserve seen_at=t0: %+v", states)
 	}
 
-	// Marking seen again must NOT clear read_at!
+	// Marking seen again must preserve BOTH read_at AND original first seen_at!
 	t2 := t1.Add(time.Minute)
 	if _, err := store.MarkSeen(ctx, "owner_1", glink.ItemKindChangelog, []string{"chg_1"}, t2); err != nil {
 		t.Fatalf("MarkSeen re-touch: %v", err)
 	}
 	states, _ = store.GetItemStates(ctx, "owner_1", glink.ItemKindChangelog, []string{"chg_1"})
-	if states["chg_1"].ReadAt == nil || !states["chg_1"].ReadAt.Equal(t1) || !states["chg_1"].SeenAt.Equal(t2) {
-		t.Fatalf("MarkSeen must preserve read_at: %+v", states["chg_1"])
+	if states["chg_1"].ReadAt == nil || !states["chg_1"].ReadAt.Equal(t1) || !states["chg_1"].SeenAt.Equal(t0) {
+		t.Fatalf("MarkSeen must preserve read_at=t1 and first seen_at=t0: %+v", states["chg_1"])
 	}
 
-	// MarkUnread clears read_at while preserving seen_at.
+	// MarkUnread clears read_at while preserving original seen_at.
 	t3 := t2.Add(time.Minute)
 	if n, err := store.MarkUnread(ctx, "owner_1", glink.ItemKindChangelog, []string{"chg_1", "chg_2"}, t3); err != nil || n != 1 {
 		t.Fatalf("MarkUnread = %d, %v", n, err)
 	}
 	states, _ = store.GetItemStates(ctx, "owner_1", glink.ItemKindChangelog, []string{"chg_1"})
-	if states["chg_1"].ReadAt != nil || states["chg_1"].SeenAt == nil {
-		t.Fatalf("MarkUnread must clear read_at and preserve seen_at: %+v", states["chg_1"])
+	if states["chg_1"].ReadAt != nil || states["chg_1"].SeenAt == nil || !states["chg_1"].SeenAt.Equal(t0) {
+		t.Fatalf("MarkUnread must clear read_at and preserve seen_at=t0: %+v", states["chg_1"])
 	}
 
-	// 2. AccountLink encrypted upsert + update + delete roundtrip.
+	// 2. AccountLink owner-bound encrypted upsert + update + delete roundtrip.
 	cryptoHelper, err := glink.NewCrypto("pg-test-encryption-secret-32-bytes")
 	if err != nil {
 		t.Fatalf("NewCrypto: %v", err)
 	}
-	accEnc, _ := cryptoHelper.EncryptOAuthToken("pg_access_1")
-	refEnc, _ := cryptoHelper.EncryptOAuthToken("pg_refresh_1")
+	accEnc, err := cryptoHelper.EncryptOAuthToken("owner_1", "pg_access_1")
+	if err != nil {
+		t.Fatalf("EncryptOAuthToken: %v", err)
+	}
+	refEnc, err := cryptoHelper.EncryptOAuthToken("owner_1", "pg_refresh_1")
+	if err != nil {
+		t.Fatalf("EncryptOAuthToken refresh: %v", err)
+	}
 
 	if err := store.UpsertAccountLink(ctx, glink.AccountLink{
 		OwnerID:         "owner_1",
@@ -132,9 +175,13 @@ func TestPostgresStoreIntegration(t *testing.T) {
 	if err != nil || gotLink == nil || gotLink.GlinkUsername != "kitze" {
 		t.Fatalf("GetAccountLink = %+v, %v", gotLink, err)
 	}
-	decAcc, err := cryptoHelper.DecryptOAuthToken(gotLink.AccessTokenEnc)
+	decAcc, err := cryptoHelper.DecryptOAuthToken("owner_1", gotLink.AccessTokenEnc)
 	if err != nil || decAcc != "pg_access_1" {
 		t.Fatalf("DecryptOAuthToken = %q, %v", decAcc, err)
+	}
+	// Swapped ownerID must fail decryption!
+	if _, err := cryptoHelper.DecryptOAuthToken("owner_2", gotLink.AccessTokenEnc); !errors.Is(err, glink.ErrInvalidCiphertext) {
+		t.Fatalf("expected cross-owner decrypt to fail, got %v", err)
 	}
 
 	if err := store.DeleteAccountLink(ctx, "owner_1"); err != nil {
@@ -144,8 +191,11 @@ func TestPostgresStoreIntegration(t *testing.T) {
 		t.Fatalf("expected nil after delete, got %+v, %v", gotLink, err)
 	}
 
-	// 3. EmailProof upsert + get + delete.
-	proofEnc, _ := cryptoHelper.EncryptEmailProof("pg_proof_token")
+	// 3. EmailProof upsert + get + expiry filter (M10) + delete.
+	proofEnc, err := cryptoHelper.EncryptEmailProof("owner_1", "pg_proof_token")
+	if err != nil {
+		t.Fatalf("EncryptEmailProof: %v", err)
+	}
 	if err := store.UpsertEmailProof(ctx, glink.EmailProofRecord{
 		OwnerID:   "owner_1",
 		Email:     "u@example.com",
@@ -159,14 +209,27 @@ func TestPostgresStoreIntegration(t *testing.T) {
 	if err != nil || gotProof == nil || gotProof.Email != "u@example.com" {
 		t.Fatalf("GetEmailProof = %+v, %v", gotProof, err)
 	}
-	if decProof, err := cryptoHelper.DecryptEmailProof(gotProof.ProofEnc); err != nil || decProof != "pg_proof_token" {
+	if decProof, err := cryptoHelper.DecryptEmailProof("owner_1", gotProof.ProofEnc); err != nil || decProof != "pg_proof_token" {
 		t.Fatalf("DecryptEmailProof = %q, %v", decProof, err)
+	}
+	// Expired email proof must NOT be returned by GetEmailProof!
+	if err := store.UpsertEmailProof(ctx, glink.EmailProofRecord{
+		OwnerID:   "owner_expired",
+		Email:     "old@example.com",
+		ProofEnc:  proofEnc,
+		ExpiresAt: t0.Add(-time.Minute),
+		UpdatedAt: t0,
+	}); err != nil {
+		t.Fatalf("UpsertEmailProof expired: %v", err)
+	}
+	if expiredProof, err := store.GetEmailProof(ctx, "owner_expired"); err != nil || expiredProof != nil {
+		t.Fatalf("expected nil for expired email proof, got %+v, err=%v", expiredProof, err)
 	}
 	if err := store.DeleteEmailProof(ctx, "owner_1"); err != nil {
 		t.Fatalf("DeleteEmailProof: %v", err)
 	}
 
-	// 4. Rolling 24h upload quota with concurrent advisory-lock race safety!
+	// 4. Rolling 24h upload quota with concurrent advisory-lock race safety + ReleaseUploadQuota rollback!
 	const (
 		quotaLimit int64 = 1000
 		chunkBytes int64 = 300
@@ -180,7 +243,7 @@ func TestPostgresStoreIntegration(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			ok, _, err := store.ReserveUploadQuota(ctx, "owner_quota", chunkBytes, quotaLimit, 24*time.Hour, t0)
+			ok, _, _, err := store.ReserveUploadQuota(ctx, "owner_quota", chunkBytes, quotaLimit, 24*time.Hour, t0)
 			if err != nil {
 				t.Errorf("ReserveUploadQuota err: %v", err)
 				return
@@ -197,13 +260,21 @@ func TestPostgresStoreIntegration(t *testing.T) {
 		t.Fatalf("expected exactly 3 allowed (900/1000) and 3 rejected under advisory lock, got ok=%d rej=%d", succeeded.Load(), rejected.Load())
 	}
 
-	// Advancing >24h prunes expired quota rows and allows uploading again.
-	ok, used, err := store.ReserveUploadQuota(ctx, "owner_quota", 900, quotaLimit, 24*time.Hour, t0.Add(25*time.Hour))
-	if err != nil || !ok || used != 900 {
-		t.Fatalf("expected quota reset after 24h window, got ok=%v used=%d err=%v", ok, used, err)
+	// Advancing >24h prunes expired quota rows and allows uploading again; test ReleaseUploadQuota refund.
+	ok, used, resID, err := store.ReserveUploadQuota(ctx, "owner_quota", 900, quotaLimit, 24*time.Hour, t0.Add(25*time.Hour))
+	if err != nil || !ok || used != 900 || resID <= 0 {
+		t.Fatalf("expected quota reset after 24h window, got ok=%v used=%d resID=%d err=%v", ok, used, resID, err)
+	}
+	if err := store.ReleaseUploadQuota(ctx, "owner_quota", resID); err != nil {
+		t.Fatalf("ReleaseUploadQuota: %v", err)
+	}
+	// After release, full 1000 bytes are available again!
+	ok, used, _, err = store.ReserveUploadQuota(ctx, "owner_quota", 1000, quotaLimit, 24*time.Hour, t0.Add(25*time.Hour))
+	if err != nil || !ok || used != 1000 {
+		t.Fatalf("expected full quota after ReleaseUploadQuota, got ok=%v used=%d err=%v", ok, used, err)
 	}
 
-	// 5. Full Service + PostgresStore end-to-end check: OTP proof + OAuth auto-refresh persistence!
+	// 5. Full Service + PostgresStore end-to-end check: OTP proof + upload quota refund on upstream error!
 	mock, srv := newMockGlinkServer(t)
 	now := t0
 	svc, err := glink.NewService(glink.Config{

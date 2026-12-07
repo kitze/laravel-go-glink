@@ -4,8 +4,11 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"regexp"
 	"strings"
 )
+
+var validBackgroundColorRe = regexp.MustCompile(`^#[0-9a-fA-F]{3,8}$|^[a-zA-Z]{3,32}$`)
 
 // EmbedKind identifies which Glink embed page to build a URL for.
 type EmbedKind string
@@ -39,11 +42,18 @@ func BuildEmbedURL(baseURL, username, projectSlug string, opts EmbedOptions) (st
 		base = DefaultBaseURL
 	}
 	u, err := url.Parse(base)
-	if err != nil || u.Scheme == "" || u.Host == "" {
+	if err != nil || u.Scheme == "" || u.Host == "" || u.User != nil {
 		return "", errors.New("glink: invalid baseURL for embed")
 	}
 	scheme := strings.ToLower(u.Scheme)
-	if scheme != "https" && scheme != "http" {
+	switch scheme {
+	case "https":
+		// Always allowed.
+	case "http":
+		if !isLocalhostHost(u.Hostname()) {
+			return "", fmt.Errorf("glink: insecure embed baseURL %q (use https or localhost)", base)
+		}
+	default:
 		return "", fmt.Errorf("glink: unsupported embed baseURL scheme %q", u.Scheme)
 	}
 
@@ -52,52 +62,67 @@ func BuildEmbedURL(baseURL, username, projectSlug string, opts EmbedOptions) (st
 	if user == "" || slug == "" {
 		return "", errors.New("glink: username and projectSlug are required to build embed URL")
 	}
+	if err := validateEmbedSegment("username", user); err != nil {
+		return "", err
+	}
+	if err := validateEmbedSegment("projectSlug", slug); err != nil {
+		return "", err
+	}
 
 	kind := opts.Kind
 	if kind == "" {
 		kind = EmbedKindWidget
 	}
 
-	prefix := "/" + url.PathEscape(user) + "/" + url.PathEscape(slug)
-	var embedPath string
+	segments := []string{user, slug}
 	switch kind {
 	case EmbedKindWidget:
-		embedPath = prefix + "/widget"
+		segments = append(segments, "widget")
 	case EmbedKindCreateRequest:
-		embedPath = prefix + "/create-request"
+		segments = append(segments, "create-request")
 	case EmbedKindChangelogSummary:
 		cSlug := strings.TrimSpace(opts.Slug)
 		vFrom := strings.TrimSpace(opts.VersionFrom)
 		vTo := strings.TrimSpace(opts.VersionTo)
 		switch {
 		case cSlug != "":
-			embedPath = prefix + "/changelog/" + url.PathEscape(cSlug) + "/summary"
+			if err := validateEmbedSegment("slug", cSlug); err != nil {
+				return "", err
+			}
+			segments = append(segments, "changelog", cSlug, "summary")
 		case vFrom != "" && vTo != "":
-			embedPath = prefix + "/changelog/summary/" + url.PathEscape(vFrom) + "/" + url.PathEscape(vTo)
+			if err := validateEmbedSegment("versionFrom", vFrom); err != nil {
+				return "", err
+			}
+			if err := validateEmbedSegment("versionTo", vTo); err != nil {
+				return "", err
+			}
+			segments = append(segments, "changelog", "summary", vFrom, vTo)
 		default:
 			return "", errors.New("glink: changelog-summary requires slug or versionFrom and versionTo")
 		}
 		if opts.ContentOnly {
-			embedPath += "/content"
+			segments = append(segments, "content")
 		}
 	case EmbedKindVersionSummary:
 		ver := strings.TrimSpace(opts.Version)
 		if ver == "" {
 			return "", errors.New("glink: version-summary requires version")
 		}
-		embedPath = prefix + "/changelog/v/" + url.PathEscape(ver)
+		if err := validateEmbedSegment("version", ver); err != nil {
+			return "", err
+		}
+		segments = append(segments, "changelog", "v", ver)
 		if opts.ContentOnly {
-			embedPath += "/content"
+			segments = append(segments, "content")
 		} else {
-			embedPath += "/summary"
+			segments = append(segments, "summary")
 		}
 	default:
 		return "", fmt.Errorf("glink: unsupported embed kind %q", kind)
 	}
 
-	basePath := strings.TrimRight(u.Path, "/")
-	u.Path = basePath + embedPath
-	u.RawPath = ""
+	u = u.JoinPath(segments...)
 	u.Fragment = ""
 
 	q := url.Values{}
@@ -106,6 +131,9 @@ func BuildEmbedURL(baseURL, username, projectSlug string, opts EmbedOptions) (st
 		q.Set("theme", theme)
 	}
 	if bg := strings.TrimSpace(opts.BackgroundColor); bg != "" {
+		if !validBackgroundColorRe.MatchString(bg) {
+			return "", fmt.Errorf("glink: invalid backgroundColor %q", bg)
+		}
 		q.Set("backgroundColor", bg)
 	}
 	if tok := strings.TrimSpace(opts.Token); tok != "" {
@@ -117,4 +145,20 @@ func BuildEmbedURL(baseURL, username, projectSlug string, opts EmbedOptions) (st
 	u.RawQuery = q.Encode()
 
 	return u.String(), nil
+}
+
+func isLocalhostHost(host string) bool {
+	switch strings.ToLower(strings.TrimSpace(host)) {
+	case "localhost", "127.0.0.1", "::1":
+		return true
+	default:
+		return false
+	}
+}
+
+func validateEmbedSegment(name, seg string) error {
+	if seg == "." || seg == ".." || strings.ContainsAny(seg, `/\`) {
+		return fmt.Errorf("glink: invalid %s path segment %q", name, seg)
+	}
+	return nil
 }

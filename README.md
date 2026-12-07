@@ -76,8 +76,9 @@ mux.Handle("/api/glink/", svc.Handler())
 | `GLINK_USERNAME` | `""` | Project owner username for embed URLs |
 | `GLINK_PROJECT_SLUG` | `""` | Project slug for embed URLs |
 | `GLINK_SOURCE_APP` | `""` | Host app identifier for provenance & claim handoffs |
-| `GLINK_ENCRYPTION_SECRET` | `""` | Secret for HKDF-SHA256 + AES-256-GCM token & cookie encryption |
-| `GLINK_PUBLIC_BASE_URL` | `""` | Public origin of your host app for OAuth `redirect_uri` |
+| `GLINK_ENCRYPTION_SECRET` | `""` | Secret (>= 32 bytes) for HKDF-SHA256 + AES-256-GCM owner-bound token & cookie encryption |
+| `GLINK_PUBLIC_BASE_URL` | `""` | Public origin of your host app for OAuth `redirect_uri` & CSRF `Origin` checks |
+| `GLINK_TRUST_PROXY_HEADERS` | `false` | Opt into reading `X-Forwarded-Host` / `X-Forwarded-Proto` when `PublicBaseURL` is empty |
 | `GLINK_BASE_PATH` | `/api/glink` | BFF route prefix |
 | `GLINK_SECURE_COOKIES` | `false` | Force `Secure` flag on OAuth state cookies |
 
@@ -86,15 +87,15 @@ mux.Handle("/api/glink/", svc.Handler())
 | Method & Path | Purpose |
 | --- | --- |
 | `GET /api/glink/status` | Integration status, unread/unseen bell counts, linked account, categories |
-| `GET /api/glink/changelogs?limit=20` | Public changelogs with per-user `seen`/`read` state |
+| `GET /api/glink/changelogs?limit=100` | Public changelogs with per-user `seen`/`read` state |
 | `POST /api/glink/changelogs/seen` | Mark `seen_at` only (does not clear `read_at` / unread badge) |
 | `POST /api/glink/changelogs/read` | Mark `read_at` and `seen_at` (clears unread badge) |
-| `DELETE /api/glink/changelogs/read` | Clear `read_at` to mark unread again |
+| `DELETE /api/glink/changelogs/read` / `POST /api/glink/changelogs/unread` | Clear `read_at` to mark unread again |
 | `GET /api/glink/requests?status=all` | Caller's private requests with `seen`/`read`/`unread`/`unreadReason` |
 | `POST /api/glink/requests` | Submit private request (auto-marks creator's initial state read) |
-| `GET /api/glink/requests/{id}` | Full thread (marks `seen_at`; `?markRead=1` also sets `read_at`) |
+| `GET /api/glink/requests/{id}` | Full thread (marks `seen_at`; read state is mutated via `POST /requests/{id}/read`) |
 | `POST /api/glink/requests/{id}/read` | Mark request `read_at` and `seen_at` |
-| `DELETE /api/glink/requests/{id}/read` | Clear request `read_at` |
+| `DELETE /api/glink/requests/{id}/read` / `POST /api/glink/requests/{id}/unread` | Clear request `read_at` |
 | `POST /api/glink/requests/{id}/comments` | Post reply comment (marks request read for caller) |
 | `POST /api/glink/requests/{id}/close` | Close request |
 | `POST /api/glink/requests/{id}/reopen` | Reopen request |

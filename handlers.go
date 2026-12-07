@@ -30,11 +30,13 @@ func Mount(router *routing.Router, svc *Service) {
 	g.Post("/changelogs/seen", h).Name("glink.changelogs.seen")
 	g.Post("/changelogs/read", h).Name("glink.changelogs.read")
 	g.Delete("/changelogs/read", h).Name("glink.changelogs.unread")
+	g.Post("/changelogs/unread", h).Name("glink.changelogs.unread.post")
 	g.Get("/requests", h).Name("glink.requests.index")
 	g.Post("/requests", h).Name("glink.requests.create")
 	g.Get("/requests/{id}", h).Name("glink.requests.show")
 	g.Post("/requests/{id}/read", h).Name("glink.requests.read")
 	g.Delete("/requests/{id}/read", h).Name("glink.requests.unread")
+	g.Post("/requests/{id}/unread", h).Name("glink.requests.unread.post")
 	g.Post("/requests/{id}/comments", h).Name("glink.requests.comments.create")
 	g.Post("/requests/{id}/close", h).Name("glink.requests.close")
 	g.Post("/requests/{id}/reopen", h).Name("glink.requests.reopen")
@@ -93,6 +95,12 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Allow", "POST, DELETE")
 			writeBFFError(w, NewError(http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "Method not allowed"))
 		}
+
+	case subpath == "/changelogs/unread":
+		if !requireMethod(w, r, http.MethodPost) {
+			return
+		}
+		s.handleChangelogsUnread(w, r)
 
 	case subpath == "/requests":
 		switch r.Method {
@@ -180,8 +188,12 @@ func (s *Service) dispatchRequestSubroute(w http.ResponseWriter, r *http.Request
 		return
 	}
 	id, err := url.PathUnescape(parts[0])
-	if err != nil || strings.TrimSpace(id) == "" {
+	if err != nil {
 		writeBFFError(w, NewError(http.StatusBadRequest, "INVALID_REQUEST_ID", "Invalid request id"))
+		return
+	}
+	if err := validateRequestID(id); err != nil {
+		writeBFFError(w, err)
 		return
 	}
 
@@ -205,6 +217,11 @@ func (s *Service) dispatchRequestSubroute(w http.ResponseWriter, r *http.Request
 				w.Header().Set("Allow", "POST, DELETE")
 				writeBFFError(w, NewError(http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "Method not allowed"))
 			}
+		case "unread":
+			if !requireMethod(w, r, http.MethodPost) {
+				return
+			}
+			s.handleRequestMarkUnread(w, r, id)
 		case "comments":
 			if !requireMethod(w, r, http.MethodPost) {
 				return
@@ -230,6 +247,9 @@ func (s *Service) dispatchRequestSubroute(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Service) authenticate(w http.ResponseWriter, r *http.Request) (*Caller, bool) {
+	if !s.checkCSRF(w, r) {
+		return nil, false
+	}
 	if s.cfg.ResolveIdentity == nil {
 		writeBFFError(w, NewError(http.StatusInternalServerError, "IDENTITY_RESOLVER_UNCONFIGURED", "IdentityResolver is not configured"))
 		return nil, false
@@ -244,6 +264,61 @@ func (s *Service) authenticate(w http.ResponseWriter, r *http.Request) (*Caller,
 		return nil, false
 	}
 	return caller, true
+}
+
+func (s *Service) checkCSRF(w http.ResponseWriter, r *http.Request) bool {
+	if s.cfg.DisableCSRFCheck {
+		return true
+	}
+	switch r.Method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return true
+	}
+
+	hasXRW := strings.TrimSpace(r.Header.Get("X-Requested-With")) != ""
+	hasJSON := isJSONContentType(r.Header.Get("Content-Type"))
+	if !hasXRW && !hasJSON {
+		writeBFFError(w, NewError(http.StatusForbidden, "CSRF_REJECTED", "Mutating requests must include X-Requested-With or Content-Type: application/json"))
+		return false
+	}
+
+	if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs != "" {
+		if sfs != "same-origin" && sfs != "none" {
+			writeBFFError(w, NewError(http.StatusForbidden, "CSRF_REJECTED", "Cross-site mutating request rejected"))
+			return false
+		}
+	}
+
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" && s.cfg.PublicBaseURL != "" {
+		if !originsEqual(origin, s.cfg.PublicBaseURL) {
+			writeBFFError(w, NewError(http.StatusForbidden, "CSRF_REJECTED", "Origin mismatch"))
+			return false
+		}
+	}
+	return true
+}
+
+func isJSONContentType(ct string) bool {
+	ct = strings.ToLower(strings.TrimSpace(ct))
+	if ct == "application/json" {
+		return true
+	}
+	if strings.HasPrefix(ct, "application/json;") {
+		return true
+	}
+	return false
+}
+
+func originsEqual(rawOrigin, rawBase string) bool {
+	o, err := url.Parse(rawOrigin)
+	if err != nil || o.Scheme == "" || o.Host == "" {
+		return false
+	}
+	b, err := url.Parse(rawBase)
+	if err != nil || b.Scheme == "" || b.Host == "" {
+		return false
+	}
+	return strings.EqualFold(o.Scheme, b.Scheme) && strings.EqualFold(o.Host, b.Host)
 }
 
 func (s *Service) handleStatus(w http.ResponseWriter, r *http.Request) {
@@ -270,6 +345,12 @@ func (s *Service) handleListChangelogs(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			writeBFFError(w, NewError(http.StatusBadRequest, "INVALID_LIMIT", "limit must be an integer"))
 			return
+		}
+		if n < 1 {
+			n = 1
+		}
+		if n > 100 {
+			n = 100
 		}
 		limit = n
 	}
@@ -375,8 +456,8 @@ func (s *Service) handleGetThread(w http.ResponseWriter, r *http.Request, id str
 	if !ok {
 		return
 	}
-	markRead := parseBoolParam(r.URL.Query().Get("markRead"))
-	resp, err := s.GetThread(r.Context(), caller, id, markRead)
+	// GET requests never mutate read state; clients must call POST /requests/{id}/read.
+	resp, err := s.GetThread(r.Context(), caller, id, false)
 	if err != nil {
 		writeBFFError(w, err)
 		return
@@ -535,11 +616,13 @@ func (s *Service) handleAccountConnect(w http.ResponseWriter, r *http.Request) {
 
 	popup := parseBoolParam(r.URL.Query().Get("popup"))
 	returnTo := SafeReturnTo(r.URL.Query().Get("returnTo"))
+	redirectURI := s.callbackURL(r)
 
 	sealed, err := s.crypto.SealOAuthState(OAuthStatePayload{
 		State:        state,
 		CodeVerifier: verifier,
 		OwnerID:      caller.UserID,
+		RedirectURI:  redirectURI,
 		ReturnTo:     returnTo,
 		Popup:        popup,
 		Exp:          s.now().UTC().Add(oauthStateTTL).Unix(),
@@ -559,7 +642,6 @@ func (s *Service) handleAccountConnect(w http.ResponseWriter, r *http.Request) {
 		MaxAge:   int(oauthStateTTL.Seconds()),
 	})
 
-	redirectURI := s.callbackURL(r)
 	q := url.Values{}
 	q.Set("client_id", s.cfg.ProjectID)
 	q.Set("redirect_uri", redirectURI)
@@ -602,28 +684,26 @@ func (s *Service) handleAccountCallback(w http.ResponseWriter, r *http.Request) 
 	}
 	http.SetCookie(w, clearCookie)
 
+	queryPopup := parseBoolParam(r.URL.Query().Get("popup"))
+
 	cookie, err := r.Cookie(s.cfg.OAuthCookieName)
 	if err != nil || strings.TrimSpace(cookie.Value) == "" {
-		writeBFFError(w, NewError(http.StatusBadRequest, "MISSING_OAUTH_STATE", "Missing OAuth state cookie"))
-		return
-	}
-
-	payload, err := s.crypto.OpenOAuthState(cookie.Value)
-	if err != nil {
-		writeBFFError(w, NewError(http.StatusBadRequest, "INVALID_OAUTH_STATE", "Invalid OAuth state cookie"))
+		writeOAuthCallbackError(w, queryPopup, http.StatusBadRequest, "MISSING_OAUTH_STATE", "Missing OAuth state cookie")
 		return
 	}
 
 	now := s.now().UTC()
-	if payload.Exp < now.Unix() {
-		writeOAuthCallbackError(w, payload.Popup, http.StatusBadRequest, "OAUTH_STATE_EXPIRED", "OAuth state has expired")
+	payload, err := s.crypto.OpenOAuthStateAt(cookie.Value, now)
+	if err != nil {
+		writeOAuthCallbackError(w, queryPopup, http.StatusBadRequest, "INVALID_OAUTH_STATE", "Invalid or expired OAuth state cookie")
 		return
 	}
+	isPopup := payload.Popup || queryPopup
 
 	// Login-CSRF protection: verify the authenticated host caller finishing OAuth
 	// is the exact same user who initiated /account/connect.
 	if !ConstantTimeEqual(payload.OwnerID, caller.UserID) {
-		writeBFFError(w, NewError(http.StatusForbidden, "LOGIN_CSRF_MISMATCH", "OAuth callback user does not match initiator"))
+		writeOAuthCallbackError(w, isPopup, http.StatusForbidden, "LOGIN_CSRF_MISMATCH", "OAuth callback user does not match initiator")
 		return
 	}
 
@@ -632,44 +712,49 @@ func (s *Service) handleAccountCallback(w http.ResponseWriter, r *http.Request) 
 		if desc == "" {
 			desc = oauthErr
 		}
-		writeOAuthCallbackError(w, payload.Popup, http.StatusBadRequest, "OAUTH_DENIED", desc)
+		writeOAuthCallbackError(w, isPopup, http.StatusBadRequest, "OAUTH_DENIED", desc)
 		return
 	}
 
 	queryState := strings.TrimSpace(r.URL.Query().Get("state"))
 	if queryState == "" || !ConstantTimeEqual(payload.State, queryState) {
-		writeOAuthCallbackError(w, payload.Popup, http.StatusBadRequest, "OAUTH_STATE_MISMATCH", "OAuth state mismatch")
+		writeOAuthCallbackError(w, isPopup, http.StatusBadRequest, "OAUTH_STATE_MISMATCH", "OAuth state mismatch")
 		return
 	}
 
 	code := strings.TrimSpace(r.URL.Query().Get("code"))
 	if code == "" {
-		writeOAuthCallbackError(w, payload.Popup, http.StatusBadRequest, "MISSING_OAUTH_CODE", "Missing authorization code")
+		writeOAuthCallbackError(w, isPopup, http.StatusBadRequest, "MISSING_OAUTH_CODE", "Missing authorization code")
 		return
+	}
+
+	redirectURI := payload.RedirectURI
+	if redirectURI == "" {
+		redirectURI = s.callbackURL(r)
 	}
 
 	tokResp, err := s.client.ExchangeOAuthToken(r.Context(), OAuthTokenRequest{
 		GrantType:    "authorization_code",
 		Code:         code,
 		CodeVerifier: payload.CodeVerifier,
-		RedirectURI:  s.callbackURL(r),
+		RedirectURI:  redirectURI,
 	})
 	if err != nil {
 		var ge *GlinkError
 		if errors.As(err, &ge) {
-			writeOAuthCallbackError(w, payload.Popup, ge.Status, ge.Code, ge.Message)
+			writeOAuthCallbackError(w, isPopup, ge.Status, ge.Code, ge.Message)
 			return
 		}
-		writeOAuthCallbackError(w, payload.Popup, http.StatusBadGateway, "OAUTH_EXCHANGE_FAILED", "Failed to complete Glink OAuth exchange")
+		writeOAuthCallbackError(w, isPopup, http.StatusBadGateway, "OAUTH_EXCHANGE_FAILED", "Failed to complete Glink OAuth exchange")
 		return
 	}
 
-	accessEnc, err := s.crypto.EncryptOAuthToken(tokResp.AccessToken)
+	accessEnc, err := s.crypto.EncryptOAuthToken(caller.UserID, tokResp.AccessToken)
 	if err != nil {
 		writeBFFError(w, err)
 		return
 	}
-	refreshEnc, err := s.crypto.EncryptOAuthToken(tokResp.RefreshToken)
+	refreshEnc, err := s.crypto.EncryptOAuthToken(caller.UserID, tokResp.RefreshToken)
 	if err != nil {
 		writeBFFError(w, err)
 		return
@@ -801,7 +886,9 @@ func (s *Service) handleEmbedURL(w http.ResponseWriter, r *http.Request) {
 	}
 
 	mintSession := true
-	if raw := strings.TrimSpace(q.Get("mintSession")); raw != "" {
+	if raw := strings.TrimSpace(q.Get("authenticated")); raw != "" {
+		mintSession = parseBoolParam(raw)
+	} else if raw := strings.TrimSpace(q.Get("mintSession")); raw != "" {
 		mintSession = parseBoolParam(raw)
 	}
 
@@ -822,12 +909,14 @@ func (s *Service) callbackURL(r *http.Request) string {
 		scheme = "https"
 	}
 	host := r.Host
-	if fwdHost := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); fwdHost != "" {
-		if idx := strings.IndexByte(fwdHost, ','); idx >= 0 {
-			fwdHost = strings.TrimSpace(fwdHost[:idx])
-		}
-		if fwdHost != "" {
-			host = fwdHost
+	if s.cfg.TrustProxyHeaders {
+		if fwdHost := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); fwdHost != "" {
+			if idx := strings.IndexByte(fwdHost, ','); idx >= 0 {
+				fwdHost = strings.TrimSpace(fwdHost[:idx])
+			}
+			if fwdHost != "" {
+				host = fwdHost
+			}
 		}
 	}
 	return scheme + "://" + host + s.cfg.BasePath + "/account/callback"
@@ -837,17 +926,23 @@ func (s *Service) isSecureRequest(r *http.Request) bool {
 	if s.cfg.SecureCookies {
 		return true
 	}
+	if s.cfg.PublicBaseURL != "" && strings.HasPrefix(strings.ToLower(s.cfg.PublicBaseURL), "https://") {
+		return true
+	}
 	if r == nil {
 		return false
 	}
 	if r.TLS != nil {
 		return true
 	}
-	proto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))
-	if idx := strings.IndexByte(proto, ','); idx >= 0 {
-		proto = strings.TrimSpace(proto[:idx])
+	if s.cfg.TrustProxyHeaders {
+		proto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))
+		if idx := strings.IndexByte(proto, ','); idx >= 0 {
+			proto = strings.TrimSpace(proto[:idx])
+		}
+		return strings.EqualFold(proto, "https")
 	}
-	return strings.EqualFold(proto, "https")
+	return false
 }
 
 func extractSubpath(reqPath, basePath string) string {
@@ -937,6 +1032,23 @@ func writeOAuthCallbackError(w http.ResponseWriter, popup bool, status int, code
 	writeBFFError(w, NewError(status, code, msg))
 }
 
+var popupJSONEscaper = strings.NewReplacer(
+	"<", `\u003c`,
+	"\u2028", `\u2028`,
+	"\u2029", `\u2029`,
+)
+
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	return string(runes[:maxRunes])
+}
+
 func writeOAuthPopupHTML(w http.ResponseWriter, status int, ok bool, errMsg string) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "private, no-store")
@@ -948,18 +1060,27 @@ func writeOAuthPopupHTML(w http.ResponseWriter, status int, ok bool, errMsg stri
 		"type": "glink:oauth",
 		"ok":   ok,
 	}
-	if !ok && errMsg != "" {
-		payload["error"] = errMsg
+	if !ok {
+		if trimmed := truncateRunes(strings.TrimSpace(errMsg), 200); trimmed != "" {
+			payload["error"] = trimmed
+		}
 	}
 	encoded, _ := json.Marshal(payload)
-	// Escape "<" to prevent accidental </script> breakout in HTML script tags.
-	safeJSON := strings.ReplaceAll(string(encoded), "<", `\u003c`)
+	safeJSON := popupJSONEscaper.Replace(string(encoded))
 
 	_, _ = fmt.Fprintf(w, `<!doctype html><html><head><meta charset="utf-8"><title>Glink</title></head><body><script>
 (function () {
+  var payload = %s;
+  try {
+    if (typeof BroadcastChannel !== "undefined") {
+      var bc = new BroadcastChannel("glink:oauth");
+      bc.postMessage(payload);
+      bc.close();
+    }
+  } catch (_) {}
   try {
     if (window.opener) {
-      window.opener.postMessage(%s, window.location.origin);
+      window.opener.postMessage(payload, window.location.origin);
     }
   } finally {
     window.close();

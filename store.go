@@ -2,8 +2,20 @@ package glink
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
+)
+
+const maxStoreItemIDs = 500
+
+var (
+	// ErrInvalidOwnerID is returned when an empty or blank ownerID is supplied to
+	// a Store or Crypto operation.
+	ErrInvalidOwnerID = errors.New("glink: owner id is required")
+	// ErrTooManyItems is returned when a Store item-state call receives more than
+	// 500 item IDs.
+	ErrTooManyItems = errors.New("glink: too many item ids")
 )
 
 // ItemState tracks per-user seen (bell/thread opened) vs manual read state for
@@ -46,12 +58,14 @@ type EmailProofRecord struct {
 // Store persists host-app state for Glink integration: seen vs. read state,
 // encrypted OAuth account links, verified email proofs, and rolling upload quotas.
 type Store interface {
-	// GetItemStates loads state rows for ownerID and kind matching itemIDs.
+	// GetItemStates loads state rows for ownerID and kind matching itemIDs (max 500).
 	// Missing item IDs are omitted from the returned map.
 	GetItemStates(ctx context.Context, ownerID, kind string, itemIDs []string) (map[string]ItemState, error)
-	// MarkSeen sets seen_at = at without modifying read_at. Returns count of affected items.
+	// MarkSeen sets seen_at = at if not already set, without modifying read_at.
+	// Returns count of affected items.
 	MarkSeen(ctx context.Context, ownerID, kind string, itemIDs []string, at time.Time) (int, error)
-	// MarkRead sets both read_at = at and seen_at = at. Returns count of affected items.
+	// MarkRead sets read_at = at and sets seen_at = at if not already set.
+	// Returns count of affected items.
 	MarkRead(ctx context.Context, ownerID, kind string, itemIDs []string, at time.Time) (int, error)
 	// MarkUnread clears read_at (leaving seen_at intact). Returns count of updated rows.
 	MarkUnread(ctx context.Context, ownerID, kind string, itemIDs []string, at time.Time) (int, error)
@@ -63,7 +77,8 @@ type Store interface {
 	// DeleteAccountLink removes the linked Glink account for ownerID (idempotent).
 	DeleteAccountLink(ctx context.Context, ownerID string) error
 
-	// GetEmailProof returns the stored verified email proof for ownerID, or (nil, nil) if none.
+	// GetEmailProof returns the non-expired stored verified email proof for ownerID,
+	// or (nil, nil) if none exists or it has expired.
 	GetEmailProof(ctx context.Context, ownerID string) (*EmailProofRecord, error)
 	// UpsertEmailProof inserts or updates the stored verified email proof for rec.OwnerID.
 	UpsertEmailProof(ctx context.Context, rec EmailProofRecord) error
@@ -72,9 +87,26 @@ type Store interface {
 
 	// ReserveUploadQuota atomically checks whether ownerID can upload bytes
 	// within the rolling window without exceeding limitBytes. If allowed, records
-	// the reservation and returns (true, newUsedBytes, nil); otherwise returns
-	// (false, currentUsedBytes, nil).
-	ReserveUploadQuota(ctx context.Context, ownerID string, bytes, limitBytes int64, window time.Duration, now time.Time) (allowed bool, usedBytes int64, err error)
+	// the reservation and returns (true, newUsedBytes, reservationID, nil);
+	// otherwise returns (false, currentUsedBytes, 0, nil).
+	ReserveUploadQuota(ctx context.Context, ownerID string, bytes, limitBytes int64, window time.Duration, now time.Time) (allowed bool, usedBytes int64, reservationID int64, err error)
+	// ReleaseUploadQuota refunds a previously reserved upload quota entry when
+	// the upstream upload creation fails (idempotent).
+	ReleaseUploadQuota(ctx context.Context, ownerID string, reservationID int64) error
+}
+
+func validateOwnerID(ownerID string) error {
+	if strings.TrimSpace(ownerID) == "" {
+		return ErrInvalidOwnerID
+	}
+	return nil
+}
+
+func prepareStoreItemIDs(ids []string) ([]string, error) {
+	if len(ids) > maxStoreItemIDs {
+		return nil, ErrTooManyItems
+	}
+	return dedupeNonEmptyIDs(ids), nil
 }
 
 func dedupeNonEmptyIDs(ids []string) []string {
