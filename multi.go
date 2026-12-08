@@ -35,7 +35,7 @@ func isValidMultiSegment(seg string) bool {
 }
 
 // MultiResolver resolves a per-project *Service for dynamic multi-app mounts
-// such as ReleaseFlow serving /api/glink/{username}/{slug}/*.
+// serving /{prefix}/{username}/{slug}/*.
 //
 // Implementations sharing a single Store across multiple apps should configure
 // Config.OwnerScope = username + "/" + slug + ":" on each resolved *Service so
@@ -67,16 +67,19 @@ func NewMultiHandler(prefix string, resolver MultiResolver) http.Handler {
 
 		username, err := url.PathUnescape(parts[0])
 		if err != nil || !isValidMultiSegment(username) {
-			writeBFFError(w, NewError(http.StatusBadRequest, "INVALID_PROJECT_PATH", "Invalid project username"))
+			writeBFFError(w, NewError(http.StatusNotFound, "PROJECT_NOT_FOUND", "Glink project not found"))
 			return
 		}
 		slug, err := url.PathUnescape(parts[1])
 		if err != nil || !isValidMultiSegment(slug) {
-			writeBFFError(w, NewError(http.StatusBadRequest, "INVALID_PROJECT_PATH", "Invalid project slug"))
+			writeBFFError(w, NewError(http.StatusNotFound, "PROJECT_NOT_FOUND", "Glink project not found"))
 			return
 		}
 
-		svc, err := resolver(r.Context(), username, slug)
+		normUser := strings.ToLower(username)
+		normSlug := strings.ToLower(slug)
+
+		svc, err := resolver(r.Context(), normUser, normSlug)
 		if err != nil {
 			writeBFFError(w, err)
 			return
@@ -86,8 +89,9 @@ func NewMultiHandler(prefix string, resolver MultiResolver) http.Handler {
 			return
 		}
 
-		mountedPrefix := normPrefix + "/" + parts[0] + "/" + parts[1]
-		r2 := r.WithContext(withMountedBasePath(r.Context(), mountedPrefix))
+		mountedPrefix := normPrefix + "/" + normUser + "/" + normSlug
+		r2 := r.Clone(withMountedBasePath(r.Context(), mountedPrefix))
+		r2.URL.Path = mountedPrefix + "/" + parts[2]
 		svc.ServeHTTP(w, r2)
 	})
 }

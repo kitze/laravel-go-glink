@@ -338,6 +338,9 @@ func cloneDesktopSession(s DesktopSession) DesktopSession {
 	s.ProofExpiresAt = cloneTimePtr(s.ProofExpiresAt)
 	s.RevokedAt = cloneTimePtr(s.RevokedAt)
 	s.ExpiresAt = s.ExpiresAt.UTC()
+	if !s.AbsoluteExpiresAt.IsZero() {
+		s.AbsoluteExpiresAt = s.AbsoluteExpiresAt.UTC()
+	}
 	s.CreatedAt = s.CreatedAt.UTC()
 	s.UpdatedAt = s.UpdatedAt.UTC()
 	return s
@@ -383,7 +386,7 @@ func (m *MemoryStore) GetDesktopSessionByTokenHash(_ context.Context, tokenHash 
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	sess, ok := m.desktopSessions[tokenHash]
-	if !ok || sess.RevokedAt != nil || !sess.ExpiresAt.After(now) {
+	if !ok || sess.RevokedAt != nil || !sess.ExpiresAt.After(now) || (!sess.AbsoluteExpiresAt.IsZero() && !sess.AbsoluteExpiresAt.After(now)) {
 		return nil, nil
 	}
 	cp := cloneDesktopSession(sess)
@@ -399,8 +402,11 @@ func (m *MemoryStore) TouchDesktopSession(_ context.Context, tokenHash string, n
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	sess, ok := m.desktopSessions[tokenHash]
-	if !ok || sess.RevokedAt != nil || !sess.ExpiresAt.After(ts) {
+	if !ok || sess.RevokedAt != nil || !sess.ExpiresAt.After(ts) || (!sess.AbsoluteExpiresAt.IsZero() && !sess.AbsoluteExpiresAt.After(ts)) {
 		return nil
+	}
+	if !sess.AbsoluteExpiresAt.IsZero() && exp.After(sess.AbsoluteExpiresAt) {
+		exp = sess.AbsoluteExpiresAt
 	}
 	sess.ExpiresAt = exp
 	sess.UpdatedAt = ts
@@ -484,8 +490,8 @@ func (m *MemoryStore) CompleteDesktopOAuthState(_ context.Context, stateHash, st
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	st, ok := m.desktopOAuthStates[stateHash]
-	if !ok {
-		return nil
+	if !ok || st.Status != DesktopOAuthStatusPending {
+		return ErrNotPending
 	}
 	st.Status = status
 	st.ErrorMsg = errorMsg

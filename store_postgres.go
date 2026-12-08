@@ -78,10 +78,13 @@ CREATE TABLE IF NOT EXISTS glink_desktop_sessions (
 	email_proof_enc TEXT NOT NULL DEFAULT '',
 	proof_expires_at TIMESTAMPTZ,
 	expires_at TIMESTAMPTZ NOT NULL,
+	absolute_expires_at TIMESTAMPTZ,
 	revoked_at TIMESTAMPTZ,
 	created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
 	updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE glink_desktop_sessions ADD COLUMN IF NOT EXISTS absolute_expires_at TIMESTAMPTZ;
 
 CREATE INDEX IF NOT EXISTS idx_glink_desktop_sessions_owner
 	ON glink_desktop_sessions (owner_id);
@@ -527,6 +530,10 @@ func (p *PostgresStore) CreateDesktopSession(ctx context.Context, sess DesktopSe
 	if sess.ProofExpiresAt != nil {
 		proofExp = sess.ProofExpiresAt.UTC()
 	}
+	var absExp any
+	if !sess.AbsoluteExpiresAt.IsZero() {
+		absExp = sess.AbsoluteExpiresAt.UTC()
+	}
 	var revokedAt any
 	if sess.RevokedAt != nil {
 		revokedAt = sess.RevokedAt.UTC()
@@ -535,9 +542,9 @@ func (p *PostgresStore) CreateDesktopSession(ctx context.Context, sess DesktopSe
 	_, err := p.db.ExecContext(ctx, `
 		INSERT INTO glink_desktop_sessions (
 			id, token_hash, owner_id, email, device_name,
-			email_proof_enc, proof_expires_at, expires_at, revoked_at,
-			created_at, updated_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+			email_proof_enc, proof_expires_at, expires_at, absolute_expires_at,
+			revoked_at, created_at, updated_at
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
 	`,
 		sess.ID,
 		sess.TokenHash,
@@ -547,6 +554,7 @@ func (p *PostgresStore) CreateDesktopSession(ctx context.Context, sess DesktopSe
 		sess.EmailProofEnc,
 		proofExp,
 		sess.ExpiresAt.UTC(),
+		absExp,
 		revokedAt,
 		createdAt,
 		updatedAt,
@@ -562,16 +570,20 @@ func (p *PostgresStore) GetDesktopSessionByTokenHash(ctx context.Context, tokenH
 		return nil, nil
 	}
 	var (
-		sess           DesktopSession
-		proofExpiresAt sql.NullTime
-		revokedAt      sql.NullTime
+		sess              DesktopSession
+		proofExpiresAt    sql.NullTime
+		absoluteExpiresAt sql.NullTime
+		revokedAt         sql.NullTime
 	)
 	err := p.db.QueryRowContext(ctx, `
 		SELECT id, token_hash, owner_id, email, device_name,
-		       email_proof_enc, proof_expires_at, expires_at, revoked_at,
-		       created_at, updated_at
+		       email_proof_enc, proof_expires_at, expires_at, absolute_expires_at,
+		       revoked_at, created_at, updated_at
 		FROM glink_desktop_sessions
-		WHERE token_hash = $1 AND revoked_at IS NULL AND expires_at > NOW()
+		WHERE token_hash = $1
+		  AND revoked_at IS NULL
+		  AND expires_at > NOW()
+		  AND (absolute_expires_at IS NULL OR absolute_expires_at > NOW())
 	`, tokenHash).Scan(
 		&sess.ID,
 		&sess.TokenHash,
@@ -581,6 +593,7 @@ func (p *PostgresStore) GetDesktopSessionByTokenHash(ctx context.Context, tokenH
 		&sess.EmailProofEnc,
 		&proofExpiresAt,
 		&sess.ExpiresAt,
+		&absoluteExpiresAt,
 		&revokedAt,
 		&sess.CreatedAt,
 		&sess.UpdatedAt,
@@ -594,6 +607,9 @@ func (p *PostgresStore) GetDesktopSessionByTokenHash(ctx context.Context, tokenH
 	if proofExpiresAt.Valid {
 		t := proofExpiresAt.Time.UTC()
 		sess.ProofExpiresAt = &t
+	}
+	if absoluteExpiresAt.Valid {
+		sess.AbsoluteExpiresAt = absoluteExpiresAt.Time.UTC()
 	}
 	if revokedAt.Valid {
 		t := revokedAt.Time.UTC()
@@ -611,8 +627,15 @@ func (p *PostgresStore) TouchDesktopSession(ctx context.Context, tokenHash strin
 	}
 	_, err := p.db.ExecContext(ctx, `
 		UPDATE glink_desktop_sessions
-		SET expires_at = $2, updated_at = $3
-		WHERE token_hash = $1 AND revoked_at IS NULL AND expires_at > $3
+		SET expires_at = CASE
+		        WHEN absolute_expires_at IS NOT NULL AND $2 > absolute_expires_at THEN absolute_expires_at
+		        ELSE $2
+		    END,
+		    updated_at = $3
+		WHERE token_hash = $1
+		  AND revoked_at IS NULL
+		  AND expires_at > $3
+		  AND (absolute_expires_at IS NULL OR absolute_expires_at > $3)
 	`, tokenHash, newExpiresAt.UTC(), now.UTC())
 	if err != nil {
 		return fmt.Errorf("glink: touch desktop session: %w", err)
@@ -755,13 +778,20 @@ func (p *PostgresStore) CompleteDesktopOAuthState(ctx context.Context, stateHash
 	if !isTerminalDesktopOAuthStatus(status) {
 		return fmt.Errorf("glink: invalid terminal desktop oauth status %q", status)
 	}
-	_, err := p.db.ExecContext(ctx, `
+	res, err := p.db.ExecContext(ctx, `
 		UPDATE glink_desktop_oauth_states
 		SET status = $2, error_msg = $3
-		WHERE state_hash = $1
+		WHERE state_hash = $1 AND status = 'pending'
 	`, stateHash, status, errorMsg)
 	if err != nil {
 		return fmt.Errorf("glink: complete desktop oauth state: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("glink: complete desktop oauth state rows affected: %w", err)
+	}
+	if n == 0 {
+		return ErrNotPending
 	}
 	return nil
 }

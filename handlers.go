@@ -102,7 +102,7 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if applyCORSHeaders(w, r, s.corsAllowedOrigins, s.cfg.AllowDesktopCORS) {
+	if applyCORSHeaders(w, r, s.corsAllowedOrigins, s.cfg.AllowDesktopCORS, s.corsAllowedHeaders) {
 		return
 	}
 
@@ -343,8 +343,8 @@ func (s *Service) checkCSRF(w http.ResponseWriter, r *http.Request, caller *Call
 		return true
 	}
 
-	// Non-cookie token authentication (Bearer glk_desk_, ReleaseFlow license
-	// headers, Sizzy desktop tokens) is immune to ambient browser cookie CSRF,
+	// Non-cookie token authentication (Bearer glk_desk_ or explicit desktop
+	// license/API token headers) is immune to ambient browser cookie CSRF,
 	// so skip Sec-Fetch-Site / Origin checks while keeping full strict cookie
 	// CSRF enforcement for all cookie-authenticated callers.
 	if caller != nil && caller.IsTokenAuth {

@@ -19,13 +19,23 @@ import (
 const (
 	// DefaultDesktopSessionTTL is the default sliding lifetime for glk_desk_ sessions (30 days).
 	DefaultDesktopSessionTTL = 30 * 24 * time.Hour
+	// DefaultDesktopSessionMaxTTL is the default absolute maximum lifetime for
+	// glk_desk_ sessions (90 days). Sliding touches never extend past this cap.
+	DefaultDesktopSessionMaxTTL = 90 * 24 * time.Hour
 
-	desktopOTPEmailCooldown     = 60 * time.Second
-	desktopOTPIPWindow          = time.Hour
-	desktopOTPIPMaxPerHour      = 10
-	desktopOTPLimiterMaxEntries = 4096
-	desktopSessionTouchInterval = time.Hour
-	maxDesktopDeviceNameRunes   = 128
+	desktopOTPEmailCooldown       = 60 * time.Second
+	desktopOTPEmailDailyWindow    = 24 * time.Hour
+	desktopOTPEmailMaxPerDay      = 15
+	desktopOTPIPWindow            = time.Hour
+	desktopOTPIPMaxPerHour        = 10
+	desktopOTPConfirmMaxFailures  = 5
+	desktopOTPConfirmChallengeTTL = 30 * time.Minute
+	desktopOTPConfirmIPWindow     = time.Hour
+	desktopOTPConfirmIPMaxPerHour = 30
+	desktopOTPLimiterMaxEntries   = 4096
+	desktopSessionTouchInterval   = time.Hour
+	maxDesktopDeviceNameRunes     = 100
+	maxDesktopOAuthErrorRunes     = 120
 )
 
 var validDeepLinkSchemeRe = regexp.MustCompile(`^[a-z][a-z0-9+.-]{0,31}$`)
@@ -89,24 +99,117 @@ func isValidEmail(email string) bool {
 	return true
 }
 
-// desktopOTPLimiter enforces a local per-email 60s cooldown and per-IP 10/hr
-// sliding window on POST /desktop/auth/start before hitting Glink upstream.
+func sanitizeControlChars(raw string) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func sanitizeDeviceName(raw string) string {
+	return truncateRunes(sanitizeControlChars(raw), maxDesktopDeviceNameRunes)
+}
+
+func sanitizeDesktopOAuthError(msg string) string {
+	clean := truncateRunes(sanitizeControlChars(msg), maxDesktopOAuthErrorRunes)
+	if clean == "" {
+		return "Failed to connect Glink account"
+	}
+	return clean
+}
+
+// canonicalOTPEmailKey canonicalizes Gmail / Googlemail dot and "+tag" aliases
+// so attackers cannot bypass per-email OTP cooldowns or daily caps using
+// victim+1@gmail.com or v.i.c.t.i.m@googlemail.com variants.
+func canonicalOTPEmailKey(email string) string {
+	norm := normalizeEmail(email)
+	at := strings.IndexByte(norm, '@')
+	if at <= 0 || at >= len(norm)-1 {
+		return norm
+	}
+	local, domain := norm[:at], norm[at+1:]
+	if domain == "gmail.com" || domain == "googlemail.com" {
+		if plus := strings.IndexByte(local, '+'); plus >= 0 {
+			local = local[:plus]
+		}
+		local = strings.ReplaceAll(local, ".", "")
+		return local + "@gmail.com"
+	}
+	return norm
+}
+
+type challengeFailureEntry struct {
+	count       int
+	lastAttempt time.Time
+}
+
+// desktopOTPLimiter enforces local rate limits on desktop OTP endpoints before
+// calling Glink upstream:
+//   - POST /desktop/auth/start: 60s per-email cooldown, 15/day per-email cap
+//     (with Gmail/Googlemail dot & +tag canonicalization), and 10/hr per-IP cap.
+//   - POST /desktop/auth/confirm: max 5 failed attempts per challengeId (then
+//     locked locally with 429 OTP_CHALLENGE_LOCKED) and 30/hr per-IP cap.
 type desktopOTPLimiter struct {
-	mu           sync.Mutex
-	emailLast    map[string]time.Time
-	ipTimestamps map[string][]time.Time
+	mu                  sync.Mutex
+	emailLast           map[string]time.Time
+	emailDaily          map[string][]time.Time
+	ipTimestamps        map[string][]time.Time
+	confirmIPTimestamps map[string][]time.Time
+	challengeFailures   map[string]challengeFailureEntry
 }
 
 func newDesktopOTPLimiter() *desktopOTPLimiter {
 	return &desktopOTPLimiter{
-		emailLast:    make(map[string]time.Time),
-		ipTimestamps: make(map[string][]time.Time),
+		emailLast:           make(map[string]time.Time),
+		emailDaily:          make(map[string][]time.Time),
+		ipTimestamps:        make(map[string][]time.Time),
+		confirmIPTimestamps: make(map[string][]time.Time),
+		challengeFailures:   make(map[string]challengeFailureEntry),
 	}
 }
 
-func (l *desktopOTPLimiter) allow(ip, email string, now time.Time) (retryAfter time.Duration, ok bool) {
+func pruneTimestampMap(m map[string][]time.Time, cutoff time.Time) {
+	for k, stamps := range m {
+		kept := stamps[:0]
+		for _, ts := range stamps {
+			if ts.After(cutoff) {
+				kept = append(kept, ts)
+			}
+		}
+		if len(kept) == 0 {
+			delete(m, k)
+		} else {
+			m[k] = kept
+		}
+	}
+}
+
+func pruneTimestampsForKey(m map[string][]time.Time, key string, cutoff time.Time) []time.Time {
+	stamps := m[key]
+	kept := stamps[:0]
+	for _, ts := range stamps {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	if len(kept) == 0 {
+		delete(m, key)
+	} else {
+		m[key] = kept
+	}
+	return kept
+}
+
+func (l *desktopOTPLimiter) allowStart(ip, email string, now time.Time) (retryAfter time.Duration, ok bool) {
 	now = now.UTC()
 	ipCutoff := now.Add(-desktopOTPIPWindow)
+	dailyCutoff := now.Add(-desktopOTPEmailDailyWindow)
+	emailKey := canonicalOTPEmailKey(email)
 
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -119,35 +222,15 @@ func (l *desktopOTPLimiter) allow(ip, email string, now time.Time) (retryAfter t
 			}
 		}
 	}
+	if len(l.emailDaily) > desktopOTPLimiterMaxEntries {
+		pruneTimestampMap(l.emailDaily, dailyCutoff)
+	}
 	if len(l.ipTimestamps) > desktopOTPLimiterMaxEntries {
-		for k, stamps := range l.ipTimestamps {
-			kept := stamps[:0]
-			for _, ts := range stamps {
-				if ts.After(ipCutoff) {
-					kept = append(kept, ts)
-				}
-			}
-			if len(kept) == 0 {
-				delete(l.ipTimestamps, k)
-			} else {
-				l.ipTimestamps[k] = kept
-			}
-		}
+		pruneTimestampMap(l.ipTimestamps, ipCutoff)
 	}
 
 	if ip != "" {
-		stamps := l.ipTimestamps[ip]
-		kept := stamps[:0]
-		for _, ts := range stamps {
-			if ts.After(ipCutoff) {
-				kept = append(kept, ts)
-			}
-		}
-		if len(kept) == 0 {
-			delete(l.ipTimestamps, ip)
-		} else {
-			l.ipTimestamps[ip] = kept
-		}
+		kept := pruneTimestampsForKey(l.ipTimestamps, ip, ipCutoff)
 		if len(kept) >= desktopOTPIPMaxPerHour {
 			wait := kept[0].Add(desktopOTPIPWindow).Sub(now)
 			if wait < time.Second {
@@ -157,7 +240,7 @@ func (l *desktopOTPLimiter) allow(ip, email string, now time.Time) (retryAfter t
 		}
 	}
 
-	if last, exists := l.emailLast[email]; exists {
+	if last, exists := l.emailLast[emailKey]; exists {
 		nextAllowed := last.Add(desktopOTPEmailCooldown)
 		if now.Before(nextAllowed) {
 			wait := nextAllowed.Sub(now)
@@ -168,11 +251,91 @@ func (l *desktopOTPLimiter) allow(ip, email string, now time.Time) (retryAfter t
 		}
 	}
 
+	dailyKept := pruneTimestampsForKey(l.emailDaily, emailKey, dailyCutoff)
+	if len(dailyKept) >= desktopOTPEmailMaxPerDay {
+		wait := dailyKept[0].Add(desktopOTPEmailDailyWindow).Sub(now)
+		if wait < time.Second {
+			wait = time.Second
+		}
+		return wait, false
+	}
+
 	if ip != "" {
 		l.ipTimestamps[ip] = append(l.ipTimestamps[ip], now)
 	}
-	l.emailLast[email] = now
+	l.emailLast[emailKey] = now
+	l.emailDaily[emailKey] = append(l.emailDaily[emailKey], now)
 	return 0, true
+}
+
+func (l *desktopOTPLimiter) allowConfirm(ip, challengeID string, now time.Time) (locked bool, retryAfter time.Duration, ok bool) {
+	now = now.UTC()
+	ipCutoff := now.Add(-desktopOTPConfirmIPWindow)
+	challengeCutoff := now.Add(-desktopOTPConfirmChallengeTTL)
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if len(l.confirmIPTimestamps) > desktopOTPLimiterMaxEntries {
+		pruneTimestampMap(l.confirmIPTimestamps, ipCutoff)
+	}
+	if len(l.challengeFailures) > desktopOTPLimiterMaxEntries {
+		for k, entry := range l.challengeFailures {
+			if entry.lastAttempt.Before(challengeCutoff) {
+				delete(l.challengeFailures, k)
+			}
+		}
+	}
+
+	if entry, exists := l.challengeFailures[challengeID]; exists {
+		if entry.lastAttempt.Before(challengeCutoff) {
+			delete(l.challengeFailures, challengeID)
+		} else if entry.count >= desktopOTPConfirmMaxFailures {
+			return true, 0, false
+		}
+	}
+
+	if ip != "" {
+		kept := pruneTimestampsForKey(l.confirmIPTimestamps, ip, ipCutoff)
+		if len(kept) >= desktopOTPConfirmIPMaxPerHour {
+			wait := kept[0].Add(desktopOTPConfirmIPWindow).Sub(now)
+			if wait < time.Second {
+				wait = time.Second
+			}
+			return false, wait, false
+		}
+		l.confirmIPTimestamps[ip] = append(kept, now)
+	}
+
+	return false, 0, true
+}
+
+func (l *desktopOTPLimiter) recordConfirmFailure(challengeID string, now time.Time) {
+	if challengeID == "" {
+		return
+	}
+	now = now.UTC()
+	challengeCutoff := now.Add(-desktopOTPConfirmChallengeTTL)
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	entry := l.challengeFailures[challengeID]
+	if !entry.lastAttempt.IsZero() && entry.lastAttempt.Before(challengeCutoff) {
+		entry = challengeFailureEntry{}
+	}
+	entry.count++
+	entry.lastAttempt = now
+	l.challengeFailures[challengeID] = entry
+}
+
+func (l *desktopOTPLimiter) clearConfirmFailures(challengeID string) {
+	if challengeID == "" {
+		return
+	}
+	l.mu.Lock()
+	delete(l.challengeFailures, challengeID)
+	l.mu.Unlock()
 }
 
 func (s *Service) clientIP(r *http.Request) string {
@@ -181,11 +344,14 @@ func (s *Service) clientIP(r *http.Request) string {
 	}
 	if s.cfg.TrustProxyHeaders {
 		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-			if idx := strings.IndexByte(xff, ','); idx >= 0 {
-				xff = strings.TrimSpace(xff[:idx])
-			}
-			if ip := net.ParseIP(xff); ip != nil {
-				return ip.String()
+			// Take the rightmost valid IP hop appended by the trusted reverse proxy
+			// (never the client-spoofable leftmost hop).
+			parts := strings.Split(xff, ",")
+			for i := len(parts) - 1; i >= 0; i-- {
+				candidate := strings.TrimSpace(parts[i])
+				if ip := net.ParseIP(candidate); ip != nil {
+					return ip.String()
+				}
 			}
 		}
 		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
@@ -265,14 +431,19 @@ func (s *Service) resolveDesktopSessionCaller(ctx context.Context, token string)
 		return nil, err
 	}
 	now := s.now().UTC()
-	if sess == nil || sess.RevokedAt != nil || !sess.ExpiresAt.After(now) || !s.matchesDesktopSessionScope(sess.OwnerID) {
+	if sess == nil || sess.RevokedAt != nil || !sess.ExpiresAt.After(now) || (!sess.AbsoluteExpiresAt.IsZero() && !sess.AbsoluteExpiresAt.After(now)) || !s.matchesDesktopSessionScope(sess.OwnerID) {
 		return nil, NewError(http.StatusUnauthorized, "INVALID_DESKTOP_SESSION", "Invalid or expired desktop session")
 	}
 
-	// Best-effort sliding TTL refresh when enough time has elapsed since last touch.
+	// Best-effort sliding TTL refresh when enough time has elapsed since last touch,
+	// capped strictly by AbsoluteExpiresAt.
 	if now.Sub(sess.UpdatedAt) >= desktopSessionTouchInterval {
+		newExp := now.Add(s.cfg.DesktopSessionTTL)
+		if !sess.AbsoluteExpiresAt.IsZero() && newExp.After(sess.AbsoluteExpiresAt) {
+			newExp = sess.AbsoluteExpiresAt
+		}
 		touchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-		_ = s.store.TouchDesktopSession(touchCtx, tokenHash, now.Add(s.cfg.DesktopSessionTTL), now)
+		_ = s.store.TouchDesktopSession(touchCtx, tokenHash, newExp, now)
 		cancel()
 	}
 
@@ -283,8 +454,11 @@ func (s *Service) resolveDesktopSessionCaller(ctx context.Context, token string)
 		}
 	}
 
+	// Return unscoped UserID ("desk:" + hash) so scopedOwnerID() applies OwnerScope strictly once.
+	unscopedUserID := strings.TrimPrefix(sess.OwnerID, s.cfg.OwnerScope)
+
 	return &Caller{
-		UserID:            sess.OwnerID,
+		UserID:            unscopedUserID,
 		Email:             normalizeEmail(sess.Email),
 		EmailVerified:     true,
 		IsTokenAuth:       true,
@@ -307,7 +481,7 @@ func (s *Service) DesktopAuthStart(ctx context.Context, clientIP string, in Desk
 	if !isValidEmail(email) {
 		return nil, 0, NewError(http.StatusBadRequest, "INVALID_EMAIL", "A valid email address is required")
 	}
-	if retryAfter, ok := s.desktopLimiter.allow(clientIP, email, s.now().UTC()); !ok {
+	if retryAfter, ok := s.desktopLimiter.allowStart(clientIP, email, s.now().UTC()); !ok {
 		return nil, retryAfter, NewError(http.StatusTooManyRequests, "RATE_LIMITED", "Too many verification requests; please wait before retrying")
 	}
 	// Use purpose "report" so the resulting emailProof from verify/confirm is
@@ -320,53 +494,69 @@ func (s *Service) DesktopAuthStart(ctx context.Context, clientIP string, in Desk
 }
 
 // DesktopAuthConfirm verifies the 6-digit OTP code via Glink and mints an
-// opaque glk_desk_ desktop session token with sliding TTL and deterministic
-// owner ID scoped by Config.OwnerScope.
-func (s *Service) DesktopAuthConfirm(ctx context.Context, in DesktopAuthConfirmInput) (*DesktopAuthConfirmResponse, error) {
+// opaque glk_desk_ desktop session token with sliding TTL (capped by
+// Config.DesktopSessionMaxTTL) and deterministic owner ID scoped by Config.OwnerScope.
+func (s *Service) DesktopAuthConfirm(ctx context.Context, clientIP string, in DesktopAuthConfirmInput) (*DesktopAuthConfirmResponse, time.Duration, error) {
 	if !s.cfg.EnableDesktopAuth {
-		return nil, NewError(http.StatusNotFound, "DESKTOP_AUTH_DISABLED", "Desktop authentication is not enabled")
+		return nil, 0, NewError(http.StatusNotFound, "DESKTOP_AUTH_DISABLED", "Desktop authentication is not enabled")
 	}
 	if err := s.requireEnabled(); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if s.crypto == nil {
-		return nil, NewError(http.StatusServiceUnavailable, "ENCRYPTION_UNCONFIGURED", "Glink encryption secret is not configured")
+		return nil, 0, NewError(http.StatusServiceUnavailable, "ENCRYPTION_UNCONFIGURED", "Glink encryption secret is not configured")
 	}
 
 	challengeID := strings.TrimSpace(in.ChallengeID)
 	email := normalizeEmail(in.Email)
 	code := strings.TrimSpace(in.Code)
 	if challengeID == "" || code == "" {
-		return nil, NewError(http.StatusBadRequest, "INVALID_VERIFICATION_INPUT", "challengeId and code are required")
+		return nil, 0, NewError(http.StatusBadRequest, "INVALID_VERIFICATION_INPUT", "challengeId and code are required")
 	}
 	if !isValidEmail(email) {
-		return nil, NewError(http.StatusBadRequest, "INVALID_EMAIL", "A valid email address is required")
+		return nil, 0, NewError(http.StatusBadRequest, "INVALID_EMAIL", "A valid email address is required")
+	}
+
+	now := s.now().UTC()
+	if locked, retryAfter, ok := s.desktopLimiter.allowConfirm(clientIP, challengeID, now); !ok {
+		if locked {
+			return nil, 0, NewError(http.StatusTooManyRequests, "OTP_CHALLENGE_LOCKED", "Too many failed verification attempts; please request a new code")
+		}
+		return nil, retryAfter, NewError(http.StatusTooManyRequests, "RATE_LIMITED", "Too many verification attempts; please wait before retrying")
 	}
 
 	resp, err := s.client.VerifyConfirm(ctx, challengeID, email, code)
 	if err != nil {
-		return nil, err
+		s.desktopLimiter.recordConfirmFailure(challengeID, now)
+		return nil, 0, err
 	}
 	if !resp.Verified {
-		return nil, NewError(http.StatusBadRequest, "VERIFICATION_FAILED", "Email verification failed")
+		s.desktopLimiter.recordConfirmFailure(challengeID, now)
+		return nil, 0, NewError(http.StatusBadRequest, "VERIFICATION_FAILED", "Email verification failed")
 	}
 
 	verifiedEmail := normalizeEmail(resp.Email)
 	if verifiedEmail == "" {
-		verifiedEmail = email
+		s.desktopLimiter.recordConfirmFailure(challengeID, now)
+		return nil, 0, NewError(http.StatusBadGateway, "INVALID_UPSTREAM_RESPONSE", "Verification response did not include verified email")
 	}
+	if verifiedEmail != email {
+		s.desktopLimiter.recordConfirmFailure(challengeID, now)
+		return nil, 0, NewError(http.StatusBadRequest, "EMAIL_MISMATCH", "Verified email does not match requested email")
+	}
+	s.desktopLimiter.clearConfirmFailures(challengeID)
 
-	ownerID := s.desktopOwnerPrefix() + SHA256Hex(verifiedEmail)[:32]
+	unscopedOwnerID := "desk:" + SHA256Hex(verifiedEmail)[:32]
+	ownerID := s.scopedOwnerID(unscopedOwnerID)
 	rawToken, err := GenerateDesktopSessionToken()
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	sessID, err := GenerateStateToken()
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
-	now := s.now().UTC()
 	var (
 		proofEnc       string
 		proofExpiresAt *time.Time
@@ -374,7 +564,7 @@ func (s *Service) DesktopAuthConfirm(ctx context.Context, in DesktopAuthConfirmI
 	if proof := strings.TrimSpace(resp.EmailProof); proof != "" {
 		proofEnc, err = s.crypto.EncryptEmailProof(ownerID, proof)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		exp := resp.ExpiresAt.UTC()
 		if resp.ExpiresAt.IsZero() {
@@ -383,22 +573,27 @@ func (s *Service) DesktopAuthConfirm(ctx context.Context, in DesktopAuthConfirmI
 		proofExpiresAt = &exp
 	}
 
+	absoluteExpiresAt := now.Add(s.cfg.DesktopSessionMaxTTL)
 	expiresAt := now.Add(s.cfg.DesktopSessionTTL)
-	deviceName := truncateRunes(strings.TrimSpace(in.DeviceName), maxDesktopDeviceNameRunes)
+	if expiresAt.After(absoluteExpiresAt) {
+		expiresAt = absoluteExpiresAt
+	}
+	deviceName := sanitizeDeviceName(in.DeviceName)
 
 	if err := s.store.CreateDesktopSession(ctx, DesktopSession{
-		ID:             "dsk_" + sessID[:24],
-		TokenHash:      SHA256Hex(rawToken),
-		OwnerID:        ownerID,
-		Email:          verifiedEmail,
-		DeviceName:     deviceName,
-		EmailProofEnc:  proofEnc,
-		ProofExpiresAt: proofExpiresAt,
-		ExpiresAt:      expiresAt,
-		CreatedAt:      now,
-		UpdatedAt:      now,
+		ID:                "dsk_" + sessID[:24],
+		TokenHash:         SHA256Hex(rawToken),
+		OwnerID:           ownerID,
+		Email:             verifiedEmail,
+		DeviceName:        deviceName,
+		EmailProofEnc:     proofEnc,
+		ProofExpiresAt:    proofExpiresAt,
+		ExpiresAt:         expiresAt,
+		AbsoluteExpiresAt: absoluteExpiresAt,
+		CreatedAt:         now,
+		UpdatedAt:         now,
 	}); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
 	return &DesktopAuthConfirmResponse{
@@ -406,7 +601,7 @@ func (s *Service) DesktopAuthConfirm(ctx context.Context, in DesktopAuthConfirmI
 		ExpiresAt: expiresAt,
 		Email:     verifiedEmail,
 		OwnerID:   ownerID,
-	}, nil
+	}, 0, nil
 }
 
 // RevokeDesktopSession revokes the active glk_desk_ session for bearerToken.
@@ -424,7 +619,7 @@ func (s *Service) RevokeDesktopSession(ctx context.Context, bearerToken string) 
 		return err
 	}
 	now := s.now().UTC()
-	if sess == nil || sess.RevokedAt != nil || !sess.ExpiresAt.After(now) || !s.matchesDesktopSessionScope(sess.OwnerID) {
+	if sess == nil || sess.RevokedAt != nil || !sess.ExpiresAt.After(now) || (!sess.AbsoluteExpiresAt.IsZero() && !sess.AbsoluteExpiresAt.After(now)) || !s.matchesDesktopSessionScope(sess.OwnerID) {
 		return NewError(http.StatusUnauthorized, "INVALID_DESKTOP_SESSION", "Invalid or expired desktop session")
 	}
 	return s.store.RevokeDesktopSessionByTokenHash(ctx, tokenHash, now)
@@ -585,8 +780,15 @@ func (s *Service) handleDesktopAuthConfirm(w http.ResponseWriter, r *http.Reques
 		writeBFFError(w, err)
 		return
 	}
-	resp, err := s.DesktopAuthConfirm(r.Context(), body)
+	resp, retryAfter, err := s.DesktopAuthConfirm(r.Context(), s.clientIP(r), body)
 	if err != nil {
+		if retryAfter > 0 {
+			secs := int(math.Ceil(retryAfter.Seconds()))
+			if secs < 1 {
+				secs = 1
+			}
+			w.Header().Set("Retry-After", strconv.Itoa(secs))
+		}
 		writeBFFError(w, err)
 		return
 	}
@@ -639,11 +841,11 @@ func (s *Service) handleDesktopOAuthPoll(w http.ResponseWriter, r *http.Request)
 
 func (s *Service) handleDesktopOAuthCallback(w http.ResponseWriter, r *http.Request, row *DesktopOAuthState, now time.Time) {
 	completeFail := func(status int, msg string) {
-		safeMsg := truncateRunes(strings.TrimSpace(msg), 200)
-		if safeMsg == "" {
-			safeMsg = "Failed to connect Glink account"
+		safeMsg := sanitizeDesktopOAuthError(msg)
+		if err := s.store.CompleteDesktopOAuthState(r.Context(), row.StateHash, DesktopOAuthStatusFailed, safeMsg); errors.Is(err, ErrNotPending) {
+			writeDesktopOAuthHTML(w, http.StatusConflict, false, "This OAuth authorization has already been finalized", "")
+			return
 		}
-		_ = s.store.CompleteDesktopOAuthState(r.Context(), row.StateHash, DesktopOAuthStatusFailed, safeMsg)
 		writeDesktopOAuthHTML(w, status, false, safeMsg, "")
 	}
 
@@ -653,11 +855,11 @@ func (s *Service) handleDesktopOAuthCallback(w http.ResponseWriter, r *http.Requ
 	}
 
 	if oauthErr := strings.TrimSpace(r.URL.Query().Get("error")); oauthErr != "" {
-		desc := strings.TrimSpace(r.URL.Query().Get("error_description"))
-		if desc == "" {
-			desc = oauthErr
+		msg := "Glink authorization was declined or failed"
+		if strings.EqualFold(oauthErr, "access_denied") {
+			msg = "Glink authorization was cancelled"
 		}
-		completeFail(http.StatusBadRequest, desc)
+		completeFail(http.StatusBadRequest, msg)
 		return
 	}
 
@@ -685,16 +887,13 @@ func (s *Service) handleDesktopOAuthCallback(w http.ResponseWriter, r *http.Requ
 		RedirectURI:  redirectURI,
 	})
 	if err != nil {
+		status := http.StatusBadGateway
 		var ge *GlinkError
-		if errors.As(err, &ge) {
-			status := ge.Status
-			if status < 400 || status > 599 {
-				status = http.StatusBadGateway
-			}
-			completeFail(status, ge.Message)
-			return
+		if errors.As(err, &ge) && ge.Status >= 400 && ge.Status <= 599 {
+			status = ge.Status
 		}
-		completeFail(http.StatusBadGateway, "Failed to complete Glink OAuth exchange")
+		// Never persist or reflect raw upstream error strings into stored OAuth state or HTML.
+		completeFail(status, "Failed to complete Glink OAuth exchange")
 		return
 	}
 
@@ -736,6 +935,10 @@ func (s *Service) handleDesktopOAuthCallback(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	if err := s.store.CompleteDesktopOAuthState(r.Context(), row.StateHash, DesktopOAuthStatusCompleted, ""); err != nil {
+		if errors.Is(err, ErrNotPending) {
+			writeDesktopOAuthHTML(w, http.StatusConflict, false, "This OAuth authorization has already been finalized", "")
+			return
+		}
 		writeDesktopOAuthHTML(w, http.StatusInternalServerError, false, "Failed to finalize desktop OAuth state", "")
 		return
 	}
@@ -757,7 +960,7 @@ func writeDesktopOAuthHTML(w http.ResponseWriter, status int, ok bool, message, 
 	}
 	var actionHTML string
 	if ok && isSafeDeepLinkURL(deepLinkURL) {
-		actionHTML = fmt.Sprintf(`<p style="margin-top:20px"><a href="%s" style="display:inline-block;padding:10px 18px;border-radius:8px;background:#111;color:#fff;text-decoration:none;font-weight:600">Return to app</a></p>`, html.EscapeString(deepLinkURL))
+		actionHTML = fmt.Sprintf(`<p style="margin-top:20px"><a href="%s" rel="noopener" style="display:inline-block;padding:10px 18px;border-radius:8px;background:#111;color:#fff;text-decoration:none;font-weight:600">Return to app</a></p>`, html.EscapeString(deepLinkURL))
 	}
 
 	_, _ = fmt.Fprintf(w, `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>%s</title><style>body{font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;background:#fafafa;color:#111}main{max-width:420px;padding:32px;background:#fff;border:1px solid #e5e7eb;border-radius:12px;text-align:center}h1{font-size:18px;margin:0 0 12px}p{font-size:14px;color:#52525b;line-height:1.5;margin:0}</style></head><body><main><h1>%s</h1><p>%s</p>%s</main></body></html>`,
@@ -768,15 +971,63 @@ func writeDesktopOAuthHTML(w http.ResponseWriter, status int, ok bool, message, 
 	)
 }
 
+var defaultCORSAllowedHeaders = []string{
+	"Authorization",
+	"Content-Type",
+	"X-Requested-With",
+	"X-Glink-Poll-Token",
+}
+
+func isValidHTTPHeaderName(h string) bool {
+	if h == "" || len(h) > 128 {
+		return false
+	}
+	for i := 0; i < len(h); i++ {
+		c := h[i]
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func buildCORSAllowedHeaders(extra []string) string {
+	seen := make(map[string]struct{}, len(defaultCORSAllowedHeaders)+len(extra))
+	out := make([]string, 0, len(defaultCORSAllowedHeaders)+len(extra))
+	add := func(raw string) {
+		h := strings.TrimSpace(raw)
+		if !isValidHTTPHeaderName(h) {
+			return
+		}
+		key := strings.ToLower(h)
+		if _, exists := seen[key]; exists {
+			return
+		}
+		seen[key] = struct{}{}
+		out = append(out, h)
+	}
+	for _, h := range defaultCORSAllowedHeaders {
+		add(h)
+	}
+	for _, h := range extra {
+		add(h)
+	}
+	return strings.Join(out, ", ")
+}
+
 // CORSMiddleware returns a standard net/http middleware that reflects
 // allowlisted origins and (when allowDesktop is true) Electron / desktop
 // renderer origins (app://, file://, localhost / 127.0.0.1 / [::1]).
+// Optional allowedHeaders are merged with the default CORS header allowlist
+// (Authorization, Content-Type, X-Requested-With, X-Glink-Poll-Token).
 // It never sets Access-Control-Allow-Credentials on wildcards or desktop origins.
-func CORSMiddleware(allowedOrigins []string, allowDesktop bool) func(http.Handler) http.Handler {
+func CORSMiddleware(allowedOrigins []string, allowDesktop bool, allowedHeaders ...string) func(http.Handler) http.Handler {
 	normalized := normalizeAllowedOrigins(allowedOrigins)
+	headersVal := buildCORSAllowedHeaders(allowedHeaders)
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if applyCORSHeaders(w, r, normalized, allowDesktop) {
+			if applyCORSHeaders(w, r, normalized, allowDesktop, headersVal) {
 				return
 			}
 			next.ServeHTTP(w, r)
@@ -784,14 +1035,14 @@ func CORSMiddleware(allowedOrigins []string, allowDesktop bool) func(http.Handle
 	}
 }
 
-// CORSMiddleware wraps next using this Service's CORSAllowedOrigins and
-// AllowDesktopCORS configuration.
+// CORSMiddleware wraps next using this Service's CORSAllowedOrigins,
+// CORSAllowedHeaders, and AllowDesktopCORS configuration.
 func (s *Service) CORSMiddleware(next http.Handler) http.Handler {
 	if s == nil {
 		return next
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if applyCORSHeaders(w, r, s.corsAllowedOrigins, s.cfg.AllowDesktopCORS) {
+		if applyCORSHeaders(w, r, s.corsAllowedOrigins, s.cfg.AllowDesktopCORS, s.corsAllowedHeaders) {
 			return
 		}
 		next.ServeHTTP(w, r)
@@ -847,7 +1098,7 @@ func isAllowedCORSOrigin(origin string, allowedOrigins []string, allowDesktop bo
 	return "", false
 }
 
-func applyCORSHeaders(w http.ResponseWriter, r *http.Request, allowedOrigins []string, allowDesktop bool) bool {
+func applyCORSHeaders(w http.ResponseWriter, r *http.Request, allowedOrigins []string, allowDesktop bool, allowedHeaders string) bool {
 	if len(allowedOrigins) == 0 && !allowDesktop {
 		return false
 	}
@@ -866,9 +1117,13 @@ func applyCORSHeaders(w http.ResponseWriter, r *http.Request, allowedOrigins []s
 		return false
 	}
 
+	if allowedHeaders == "" {
+		allowedHeaders = buildCORSAllowedHeaders(nil)
+	}
+
 	w.Header().Set("Access-Control-Allow-Origin", reflectVal)
 	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-	w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Requested-With, X-Glink-Poll-Token, X-ReleaseFlow-License-Key, X-ReleaseFlow-Activation-Id, X-Sizzy-Token")
+	w.Header().Set("Access-Control-Allow-Headers", allowedHeaders)
 	w.Header().Set("Access-Control-Max-Age", "600")
 
 	if r.Method == http.MethodOptions {

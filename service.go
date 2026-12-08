@@ -41,7 +41,7 @@ type Caller struct {
 	Name          string
 	// IsTokenAuth MUST ONLY be set true when the caller authenticated via
 	// explicit non-cookie request headers (e.g. Authorization: Bearer,
-	// glk_desk_ session, X-ReleaseFlow-License-Key, or Sizzy desktop token)
+	// glk_desk_ session, or desktop license/activation headers)
 	// and NEVER via ambient browser cookies. When true, browser-cookie CSRF
 	// checks (Origin / Sec-Fetch-Site) are bypassed while all auth, ownership,
 	// and rate-limit invariants remain strictly enforced.
@@ -115,13 +115,17 @@ type Config struct {
 	// Defaults to false so web-only apps do not expose unauthenticated desktop OTP routes.
 	EnableDesktopAuth bool
 	// AllowedDeepLinkSchemes is the strict allowlist of lowercase custom URL
-	// schemes (matching ^[a-z][a-z0-9+.-]{0,31}$, e.g. "supermac", "sotto",
-	// "mindy", "sizzy") accepted by POST /desktop/oauth/start.
+	// schemes (matching ^[a-z][a-z0-9+.-]{0,31}$, e.g. "myapp") accepted by
+	// POST /desktop/oauth/start.
 	AllowedDeepLinkSchemes []string
 	// DesktopSessionTTL is the sliding lifetime for minted glk_desk_ desktop
 	// sessions (default: 30 days).
 	DesktopSessionTTL time.Duration
-	// OwnerScope is an optional namespace prefix (e.g. "kitze/sotto:") prepended
+	// DesktopSessionMaxTTL is the absolute maximum lifetime for minted glk_desk_
+	// desktop sessions (default: 90 days). Sliding refreshes never extend a
+	// session past CreatedAt + DesktopSessionMaxTTL.
+	DesktopSessionMaxTTL time.Duration
+	// OwnerScope is an optional namespace prefix (e.g. "acme/myapp:") prepended
 	// to store owner IDs so multiple apps sharing one PostgreSQL database never
 	// collide item states, account links, desktop sessions, desktop OAuth states,
 	// or upload quotas.
@@ -129,6 +133,10 @@ type Config struct {
 	// CORSAllowedOrigins is an optional allowlist of origins reflected by
 	// CORSMiddleware and ServeHTTP.
 	CORSAllowedOrigins []string
+	// CORSAllowedHeaders is an optional list of additional request header names
+	// merged with the default CORS allowlist (Authorization, Content-Type,
+	// X-Requested-With, X-Glink-Poll-Token).
+	CORSAllowedHeaders []string
 	// AllowDesktopCORS reflects Electron / desktop webview origins (app://,
 	// file://, localhost / 127.0.0.1 / [::1]) without setting
 	// Access-Control-Allow-Credentials.
@@ -156,6 +164,7 @@ type Service struct {
 	enabled                bool
 	allowedDeepLinkSchemes map[string]struct{}
 	corsAllowedOrigins     []string
+	corsAllowedHeaders     string
 	desktopLimiter         *desktopOTPLimiter
 
 	// Fixed-size striped mutex table bounding memory while serializing per-owner
@@ -187,6 +196,9 @@ func NewService(cfg Config) (*Service, error) {
 	}
 	if cfg.DesktopSessionTTL <= 0 {
 		cfg.DesktopSessionTTL = DefaultDesktopSessionTTL
+	}
+	if cfg.DesktopSessionMaxTTL <= 0 {
+		cfg.DesktopSessionMaxTTL = DefaultDesktopSessionMaxTTL
 	}
 	cfg.OwnerScope = strings.TrimSpace(cfg.OwnerScope)
 
@@ -244,6 +256,7 @@ func NewService(cfg Config) (*Service, error) {
 		enabled:                enabled,
 		allowedDeepLinkSchemes: allowedSchemes,
 		corsAllowedOrigins:     normalizeAllowedOrigins(cfg.CORSAllowedOrigins),
+		corsAllowedHeaders:     buildCORSAllowedHeaders(cfg.CORSAllowedHeaders),
 		desktopLimiter:         newDesktopOTPLimiter(),
 	}, nil
 }
@@ -288,6 +301,13 @@ func (p *Package) Register(app *laravel.Registrar) error {
 		for _, part := range strings.Split(rawSchemes, ",") {
 			if trimmed := strings.TrimSpace(part); trimmed != "" {
 				cfg.AllowedDeepLinkSchemes = append(cfg.AllowedDeepLinkSchemes, trimmed)
+			}
+		}
+	}
+	if rawHeaders := strings.TrimSpace(env.String("GLINK_CORS_ALLOWED_HEADERS", "")); rawHeaders != "" {
+		for _, part := range strings.Split(rawHeaders, ",") {
+			if trimmed := strings.TrimSpace(part); trimmed != "" {
+				cfg.CORSAllowedHeaders = append(cfg.CORSAllowedHeaders, trimmed)
 			}
 		}
 	}
@@ -347,7 +367,7 @@ func (s *Service) scopedOwnerID(ownerID string) string {
 	if ownerID == "" {
 		return ""
 	}
-	if s.cfg.OwnerScope == "" || strings.HasPrefix(ownerID, s.cfg.OwnerScope) {
+	if s.cfg.OwnerScope == "" {
 		return ownerID
 	}
 	return s.cfg.OwnerScope + ownerID

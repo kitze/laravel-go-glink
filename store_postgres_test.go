@@ -346,33 +346,52 @@ func TestPostgresStoreIntegration(t *testing.T) {
 		t.Fatal("expected 429 quota error on second upload on Postgres")
 	}
 
-	// 6. Desktop sessions on Postgres: create, get, touch, revoke, expired filter!
+	// 6. Desktop sessions on Postgres: create, get, touch (clamped by AbsoluteExpiresAt), revoke, expired filter!
 	proofExp := t0.Add(24 * time.Hour)
+	absExp := t0.Add(40 * 24 * time.Hour)
 	if err := store.CreateDesktopSession(ctx, glink.DesktopSession{
-		ID:             "dsk_pg_1",
-		TokenHash:      glink.SHA256Hex("glk_desk_pg_tok_1"),
-		OwnerID:        "kitze/sotto:desk:abc123",
-		Email:          "pgdesk@example.com",
-		DeviceName:     "Mac Studio",
-		EmailProofEnc:  proofEnc,
-		ProofExpiresAt: &proofExp,
-		ExpiresAt:      t0.Add(30 * 24 * time.Hour),
-		CreatedAt:      t0,
-		UpdatedAt:      t0,
+		ID:                "dsk_pg_1",
+		TokenHash:         glink.SHA256Hex("glk_desk_pg_tok_1"),
+		OwnerID:           "kitze/sotto:desk:abc123",
+		Email:             "pgdesk@example.com",
+		DeviceName:        "Mac Studio",
+		EmailProofEnc:     proofEnc,
+		ProofExpiresAt:    &proofExp,
+		ExpiresAt:         t0.Add(30 * 24 * time.Hour),
+		AbsoluteExpiresAt: absExp,
+		CreatedAt:         t0,
+		UpdatedAt:         t0,
 	}); err != nil {
 		t.Fatalf("CreateDesktopSession on Postgres: %v", err)
 	}
 	gotDesk, err := store.GetDesktopSessionByTokenHash(ctx, glink.SHA256Hex("glk_desk_pg_tok_1"))
-	if err != nil || gotDesk == nil || gotDesk.OwnerID != "kitze/sotto:desk:abc123" || gotDesk.DeviceName != "Mac Studio" {
+	if err != nil || gotDesk == nil || gotDesk.OwnerID != "kitze/sotto:desk:abc123" || gotDesk.DeviceName != "Mac Studio" || !gotDesk.AbsoluteExpiresAt.Equal(absExp) {
 		t.Fatalf("GetDesktopSessionByTokenHash on Postgres: %+v, err=%v", gotDesk, err)
 	}
+	// Attempting to slide past AbsoluteExpiresAt (45d > 40d) MUST clamp to absExp!
 	newExp := t0.Add(45 * 24 * time.Hour)
 	if err := store.TouchDesktopSession(ctx, glink.SHA256Hex("glk_desk_pg_tok_1"), newExp, t0.Add(2*time.Hour)); err != nil {
 		t.Fatalf("TouchDesktopSession on Postgres: %v", err)
 	}
 	gotDesk, _ = store.GetDesktopSessionByTokenHash(ctx, glink.SHA256Hex("glk_desk_pg_tok_1"))
-	if gotDesk == nil || !gotDesk.ExpiresAt.Equal(newExp) {
-		t.Fatalf("expected touched expires_at=%v, got %+v", newExp, gotDesk)
+	if gotDesk == nil || !gotDesk.ExpiresAt.Equal(absExp) {
+		t.Fatalf("expected touched expires_at clamped to absExp=%v, got %+v", absExp, gotDesk)
+	}
+	// Session whose absolute_expires_at is already in the past MUST be filtered out even if expires_at is future!
+	if err := store.CreateDesktopSession(ctx, glink.DesktopSession{
+		ID:                "dsk_pg_absexp",
+		TokenHash:         glink.SHA256Hex("glk_desk_pg_tok_absexp"),
+		OwnerID:           "kitze/sotto:desk:absexp",
+		Email:             "expired@example.com",
+		ExpiresAt:         t0.Add(24 * time.Hour),
+		AbsoluteExpiresAt: t0.Add(-time.Minute),
+		CreatedAt:         t0.Add(-90 * 24 * time.Hour),
+		UpdatedAt:         t0,
+	}); err != nil {
+		t.Fatalf("CreateDesktopSession absexp on Postgres: %v", err)
+	}
+	if gotAbsExp, err := store.GetDesktopSessionByTokenHash(ctx, glink.SHA256Hex("glk_desk_pg_tok_absexp")); err != nil || gotAbsExp != nil {
+		t.Fatalf("expected nil for past absolute_expires_at on Postgres, got %+v err=%v", gotAbsExp, err)
 	}
 	if err := store.RevokeDesktopSessionByTokenHash(ctx, glink.SHA256Hex("glk_desk_pg_tok_1"), t0.Add(3*time.Hour)); err != nil {
 		t.Fatalf("RevokeDesktopSessionByTokenHash on Postgres: %v", err)
@@ -387,7 +406,7 @@ func TestPostgresStoreIntegration(t *testing.T) {
 		PollTokenHash:   glink.SHA256Hex("pg_oauth_poll_1"),
 		OwnerID:         "kitze/sotto:rf:lic_pg",
 		CodeVerifierEnc: "enc_ver_pg",
-		RedirectURI:     "https://releaseflow.kitze.casa/api/glink/kitze/sotto/account/callback",
+		RedirectURI:     "https://app.example.com/api/glink/kitze/sotto/account/callback",
 		DeepLinkURL:     "sotto://glink-connected",
 		Status:          glink.DesktopOAuthStatusPending,
 		ExpiresAt:       t0.Add(10 * time.Minute),
@@ -423,9 +442,12 @@ func TestPostgresStoreIntegration(t *testing.T) {
 	if row, err := store.PollDesktopOAuthState(ctx, glink.SHA256Hex("pg_oauth_poll_1"), "kitze/mindy:rf:lic_pg", t0.Add(time.Minute)); err != nil || row != nil {
 		t.Fatalf("expected nil for wrong owner poll on Postgres, got %+v err=%v", row, err)
 	}
-	// Mark completed, then race 6 concurrent polls -> exactly 1 delivers terminal state!
+	// Mark completed, then verify second transition fails with ErrNotPending, and race 6 concurrent polls -> exactly 1 delivers terminal state!
 	if err := store.CompleteDesktopOAuthState(ctx, glink.SHA256Hex("pg_oauth_state_1"), glink.DesktopOAuthStatusCompleted, ""); err != nil {
 		t.Fatalf("CompleteDesktopOAuthState on Postgres: %v", err)
+	}
+	if err := store.CompleteDesktopOAuthState(ctx, glink.SHA256Hex("pg_oauth_state_1"), glink.DesktopOAuthStatusFailed, "replay"); !errors.Is(err, glink.ErrNotPending) {
+		t.Fatalf("expected ErrNotPending on second CompleteDesktopOAuthState on Postgres, got %v", err)
 	}
 	var (
 		pollWG    sync.WaitGroup
@@ -455,7 +477,7 @@ func TestPostgresStoreIntegration(t *testing.T) {
 	mockMindy, srvMindy := newMockGlinkServer(t)
 	pgNow := time.Now().UTC().Truncate(time.Second)
 	sharedResolver := func(r *http.Request) (*glink.Caller, error) {
-		if r.Header.Get("X-ReleaseFlow-License-Key") == "lic_pg_multi" {
+		if r.Header.Get("X-App-License-Key") == "lic_pg_multi" {
 			return &glink.Caller{
 				UserID:        "rf:lic_pg_multi",
 				Email:         "multi@example.com",
@@ -471,7 +493,7 @@ func TestPostgresStoreIntegration(t *testing.T) {
 		ProjectID:              "proj_sotto",
 		OwnerScope:             "kitze/sotto:",
 		EncryptionSecret:       "pg-multi-secret-32-bytes-minimum-key!",
-		PublicBaseURL:          "https://releaseflow.kitze.casa",
+		PublicBaseURL:          "https://app.example.com",
 		EnableDesktopAuth:      true,
 		AllowedDeepLinkSchemes: []string{"sotto"},
 		Store:                  store,
@@ -487,7 +509,7 @@ func TestPostgresStoreIntegration(t *testing.T) {
 		ProjectID:              "proj_mindy",
 		OwnerScope:             "kitze/mindy:",
 		EncryptionSecret:       "pg-multi-secret-32-bytes-minimum-key!",
-		PublicBaseURL:          "https://releaseflow.kitze.casa",
+		PublicBaseURL:          "https://app.example.com",
 		EnableDesktopAuth:      true,
 		AllowedDeepLinkSchemes: []string{"mindy"},
 		Store:                  store,
@@ -518,7 +540,7 @@ func TestPostgresStoreIntegration(t *testing.T) {
 	// Mark chg_1 read on sotto -> mindy stays unread=2 on same Postgres table!
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, "/api/glink/kitze/sotto/changelogs/read", strings.NewReader(`{"ids":["chg_1"]}`))
-	req.Header.Set("X-ReleaseFlow-License-Key", "lic_pg_multi")
+	req.Header.Set("X-App-License-Key", "lic_pg_multi")
 	req.Header.Set("Content-Type", "application/json")
 	mounted.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -527,7 +549,7 @@ func TestPostgresStoreIntegration(t *testing.T) {
 
 	rec = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodGet, "/api/glink/kitze/sotto/status", nil)
-	req.Header.Set("X-ReleaseFlow-License-Key", "lic_pg_multi")
+	req.Header.Set("X-App-License-Key", "lic_pg_multi")
 	mounted.ServeHTTP(rec, req)
 	var stSotto glink.StatusResponse
 	_ = json.Unmarshal(rec.Body.Bytes(), &stSotto)
@@ -537,7 +559,7 @@ func TestPostgresStoreIntegration(t *testing.T) {
 
 	rec = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodGet, "/api/glink/kitze/mindy/status", nil)
-	req.Header.Set("X-ReleaseFlow-License-Key", "lic_pg_multi")
+	req.Header.Set("X-App-License-Key", "lic_pg_multi")
 	mounted.ServeHTTP(rec, req)
 	var stMindy glink.StatusResponse
 	_ = json.Unmarshal(rec.Body.Bytes(), &stMindy)
@@ -548,7 +570,7 @@ func TestPostgresStoreIntegration(t *testing.T) {
 	// Full RFC 8252 desktop OAuth flow on MountMulti + Postgres: links sotto ONLY, mindy stays unlinked!
 	rec = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodPost, "/api/glink/kitze/sotto/desktop/oauth/start", strings.NewReader(`{"deepLinkScheme":"sotto"}`))
-	req.Header.Set("X-ReleaseFlow-License-Key", "lic_pg_multi")
+	req.Header.Set("X-App-License-Key", "lic_pg_multi")
 	req.Header.Set("Content-Type", "application/json")
 	mounted.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -567,7 +589,7 @@ func TestPostgresStoreIntegration(t *testing.T) {
 
 	rec = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodGet, "/api/glink/kitze/sotto/desktop/oauth/poll?pollToken="+url.QueryEscape(oauthStart.PollToken), nil)
-	req.Header.Set("X-ReleaseFlow-License-Key", "lic_pg_multi")
+	req.Header.Set("X-App-License-Key", "lic_pg_multi")
 	mounted.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"status":"completed"`) {
 		t.Fatalf("pg multi desktop oauth poll: %d %s", rec.Code, rec.Body.String())
@@ -576,7 +598,7 @@ func TestPostgresStoreIntegration(t *testing.T) {
 	// Confirm mindy is still unlinked!
 	rec = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodGet, "/api/glink/kitze/mindy/status", nil)
-	req.Header.Set("X-ReleaseFlow-License-Key", "lic_pg_multi")
+	req.Header.Set("X-App-License-Key", "lic_pg_multi")
 	mounted.ServeHTTP(rec, req)
 	stMindy = glink.StatusResponse{}
 	_ = json.Unmarshal(rec.Body.Bytes(), &stMindy)

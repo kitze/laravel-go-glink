@@ -16,6 +16,9 @@ var (
 	// ErrTooManyItems is returned when a Store item-state call receives more than
 	// 500 item IDs.
 	ErrTooManyItems = errors.New("glink: too many item ids")
+	// ErrNotPending is returned by CompleteDesktopOAuthState when the desktop
+	// OAuth state row does not exist or is no longer in "pending" status.
+	ErrNotPending = errors.New("glink: desktop oauth state is not pending")
 )
 
 // ItemState tracks per-user seen (bell/thread opened) vs manual read state for
@@ -63,12 +66,13 @@ type DesktopSession struct {
 	OwnerID        string
 	Email          string
 	DeviceName     string
-	EmailProofEnc  string
-	ProofExpiresAt *time.Time
-	ExpiresAt      time.Time
-	RevokedAt      *time.Time
-	CreatedAt      time.Time
-	UpdatedAt      time.Time
+	EmailProofEnc     string
+	ProofExpiresAt    *time.Time
+	ExpiresAt         time.Time
+	AbsoluteExpiresAt time.Time
+	RevokedAt         *time.Time
+	CreatedAt         time.Time
+	UpdatedAt         time.Time
 }
 
 // DesktopOAuthState tracks an RFC 8252 system-browser desktop OAuth PKCE flow
@@ -145,8 +149,9 @@ type Store interface {
 	// unconsumed, unexpired desktop OAuth state row matching stateHash.
 	// Returns (nil, nil) if missing, already consumed, or expired.
 	ConsumeDesktopOAuthStateByStateHash(ctx context.Context, stateHash string, now time.Time) (*DesktopOAuthState, error)
-	// CompleteDesktopOAuthState updates a desktop OAuth state row to a terminal
-	// status ("completed" or "failed") with an optional error message.
+	// CompleteDesktopOAuthState atomically transitions a pending desktop OAuth
+	// state row to a terminal status ("completed" or "failed") with an optional
+	// error message. Returns ErrNotPending if the row is missing or already terminal.
 	CompleteDesktopOAuthState(ctx context.Context, stateHash, status, errorMsg string) error
 	// PollDesktopOAuthState looks up an unexpired, undelivered desktop OAuth state
 	// matching pollTokenHash AND ownerID. When the row is in a terminal status
