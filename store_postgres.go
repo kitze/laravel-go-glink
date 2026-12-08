@@ -68,6 +68,41 @@ CREATE TABLE IF NOT EXISTS glink_upload_quotas (
 
 CREATE INDEX IF NOT EXISTS idx_glink_upload_quotas_owner_created
 	ON glink_upload_quotas (owner_id, created_at);
+
+CREATE TABLE IF NOT EXISTS glink_desktop_sessions (
+	id TEXT PRIMARY KEY,
+	token_hash TEXT UNIQUE NOT NULL,
+	owner_id TEXT NOT NULL CHECK (owner_id <> '' AND btrim(owner_id) <> ''),
+	email TEXT NOT NULL,
+	device_name TEXT NOT NULL DEFAULT '',
+	email_proof_enc TEXT NOT NULL DEFAULT '',
+	proof_expires_at TIMESTAMPTZ,
+	expires_at TIMESTAMPTZ NOT NULL,
+	revoked_at TIMESTAMPTZ,
+	created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+	updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_glink_desktop_sessions_owner
+	ON glink_desktop_sessions (owner_id);
+
+CREATE TABLE IF NOT EXISTS glink_desktop_oauth_states (
+	state_hash TEXT PRIMARY KEY,
+	poll_token_hash TEXT UNIQUE NOT NULL,
+	owner_id TEXT NOT NULL CHECK (owner_id <> '' AND btrim(owner_id) <> ''),
+	code_verifier_enc TEXT NOT NULL,
+	redirect_uri TEXT NOT NULL,
+	deep_link_url TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL CHECK (status IN ('pending', 'completed', 'failed')),
+	error_msg TEXT NOT NULL DEFAULT '',
+	expires_at TIMESTAMPTZ NOT NULL,
+	consumed_at TIMESTAMPTZ,
+	delivered_at TIMESTAMPTZ,
+	created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_glink_desktop_oauth_states_owner
+	ON glink_desktop_oauth_states (owner_id);
 `
 
 // AutoMigrate creates all required Glink host-app tables and indexes if they do
@@ -470,4 +505,338 @@ func (p *PostgresStore) ReleaseUploadQuota(ctx context.Context, ownerID string, 
 		return fmt.Errorf("glink: release upload quota: %w", err)
 	}
 	return nil
+}
+
+func (p *PostgresStore) CreateDesktopSession(ctx context.Context, sess DesktopSession) error {
+	if err := validateOwnerID(sess.OwnerID); err != nil {
+		return err
+	}
+	if strings.TrimSpace(sess.ID) == "" || strings.TrimSpace(sess.TokenHash) == "" || strings.TrimSpace(sess.Email) == "" {
+		return fmt.Errorf("glink: invalid desktop session")
+	}
+	now := time.Now().UTC()
+	createdAt := sess.CreatedAt.UTC()
+	if sess.CreatedAt.IsZero() {
+		createdAt = now
+	}
+	updatedAt := sess.UpdatedAt.UTC()
+	if sess.UpdatedAt.IsZero() {
+		updatedAt = now
+	}
+	var proofExp any
+	if sess.ProofExpiresAt != nil {
+		proofExp = sess.ProofExpiresAt.UTC()
+	}
+	var revokedAt any
+	if sess.RevokedAt != nil {
+		revokedAt = sess.RevokedAt.UTC()
+	}
+
+	_, err := p.db.ExecContext(ctx, `
+		INSERT INTO glink_desktop_sessions (
+			id, token_hash, owner_id, email, device_name,
+			email_proof_enc, proof_expires_at, expires_at, revoked_at,
+			created_at, updated_at
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+	`,
+		sess.ID,
+		sess.TokenHash,
+		sess.OwnerID,
+		sess.Email,
+		sess.DeviceName,
+		sess.EmailProofEnc,
+		proofExp,
+		sess.ExpiresAt.UTC(),
+		revokedAt,
+		createdAt,
+		updatedAt,
+	)
+	if err != nil {
+		return fmt.Errorf("glink: create desktop session: %w", err)
+	}
+	return nil
+}
+
+func (p *PostgresStore) GetDesktopSessionByTokenHash(ctx context.Context, tokenHash string) (*DesktopSession, error) {
+	if strings.TrimSpace(tokenHash) == "" {
+		return nil, nil
+	}
+	var (
+		sess           DesktopSession
+		proofExpiresAt sql.NullTime
+		revokedAt      sql.NullTime
+	)
+	err := p.db.QueryRowContext(ctx, `
+		SELECT id, token_hash, owner_id, email, device_name,
+		       email_proof_enc, proof_expires_at, expires_at, revoked_at,
+		       created_at, updated_at
+		FROM glink_desktop_sessions
+		WHERE token_hash = $1 AND revoked_at IS NULL AND expires_at > NOW()
+	`, tokenHash).Scan(
+		&sess.ID,
+		&sess.TokenHash,
+		&sess.OwnerID,
+		&sess.Email,
+		&sess.DeviceName,
+		&sess.EmailProofEnc,
+		&proofExpiresAt,
+		&sess.ExpiresAt,
+		&revokedAt,
+		&sess.CreatedAt,
+		&sess.UpdatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("glink: get desktop session: %w", err)
+	}
+	if proofExpiresAt.Valid {
+		t := proofExpiresAt.Time.UTC()
+		sess.ProofExpiresAt = &t
+	}
+	if revokedAt.Valid {
+		t := revokedAt.Time.UTC()
+		sess.RevokedAt = &t
+	}
+	sess.ExpiresAt = sess.ExpiresAt.UTC()
+	sess.CreatedAt = sess.CreatedAt.UTC()
+	sess.UpdatedAt = sess.UpdatedAt.UTC()
+	return &sess, nil
+}
+
+func (p *PostgresStore) TouchDesktopSession(ctx context.Context, tokenHash string, newExpiresAt, now time.Time) error {
+	if strings.TrimSpace(tokenHash) == "" {
+		return nil
+	}
+	_, err := p.db.ExecContext(ctx, `
+		UPDATE glink_desktop_sessions
+		SET expires_at = $2, updated_at = $3
+		WHERE token_hash = $1 AND revoked_at IS NULL AND expires_at > $3
+	`, tokenHash, newExpiresAt.UTC(), now.UTC())
+	if err != nil {
+		return fmt.Errorf("glink: touch desktop session: %w", err)
+	}
+	return nil
+}
+
+func (p *PostgresStore) RevokeDesktopSessionByTokenHash(ctx context.Context, tokenHash string, revokedAt time.Time) error {
+	if strings.TrimSpace(tokenHash) == "" {
+		return nil
+	}
+	ts := revokedAt.UTC()
+	_, err := p.db.ExecContext(ctx, `
+		UPDATE glink_desktop_sessions
+		SET revoked_at = COALESCE(revoked_at, $2), updated_at = $2
+		WHERE token_hash = $1
+	`, tokenHash, ts)
+	if err != nil {
+		return fmt.Errorf("glink: revoke desktop session: %w", err)
+	}
+	return nil
+}
+
+func (p *PostgresStore) CreateDesktopOAuthState(ctx context.Context, st DesktopOAuthState) error {
+	if err := validateOwnerID(st.OwnerID); err != nil {
+		return err
+	}
+	if strings.TrimSpace(st.StateHash) == "" || strings.TrimSpace(st.PollTokenHash) == "" || strings.TrimSpace(st.CodeVerifierEnc) == "" || strings.TrimSpace(st.RedirectURI) == "" {
+		return fmt.Errorf("glink: invalid desktop oauth state")
+	}
+	if st.Status == "" {
+		st.Status = DesktopOAuthStatusPending
+	}
+	if !isValidDesktopOAuthStatus(st.Status) {
+		return fmt.Errorf("glink: invalid desktop oauth status %q", st.Status)
+	}
+	createdAt := st.CreatedAt.UTC()
+	if st.CreatedAt.IsZero() {
+		createdAt = time.Now().UTC()
+	}
+
+	_, err := p.db.ExecContext(ctx, `
+		INSERT INTO glink_desktop_oauth_states (
+			state_hash, poll_token_hash, owner_id, code_verifier_enc,
+			redirect_uri, deep_link_url, status, error_msg,
+			expires_at, created_at
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+	`,
+		st.StateHash,
+		st.PollTokenHash,
+		st.OwnerID,
+		st.CodeVerifierEnc,
+		st.RedirectURI,
+		st.DeepLinkURL,
+		st.Status,
+		st.ErrorMsg,
+		st.ExpiresAt.UTC(),
+		createdAt,
+	)
+	if err != nil {
+		return fmt.Errorf("glink: create desktop oauth state: %w", err)
+	}
+	return nil
+}
+
+func (p *PostgresStore) ConsumeDesktopOAuthStateByStateHash(ctx context.Context, stateHash string, now time.Time) (*DesktopOAuthState, error) {
+	if strings.TrimSpace(stateHash) == "" {
+		return nil, nil
+	}
+	ts := now.UTC()
+
+	tx, err := p.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("glink: consume desktop oauth state begin tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var (
+		st          DesktopOAuthState
+		consumedAt  sql.NullTime
+		deliveredAt sql.NullTime
+	)
+	err = tx.QueryRowContext(ctx, `
+		SELECT state_hash, poll_token_hash, owner_id, code_verifier_enc,
+		       redirect_uri, deep_link_url, status, error_msg,
+		       expires_at, consumed_at, delivered_at, created_at
+		FROM glink_desktop_oauth_states
+		WHERE state_hash = $1
+		FOR UPDATE
+	`, stateHash).Scan(
+		&st.StateHash,
+		&st.PollTokenHash,
+		&st.OwnerID,
+		&st.CodeVerifierEnc,
+		&st.RedirectURI,
+		&st.DeepLinkURL,
+		&st.Status,
+		&st.ErrorMsg,
+		&st.ExpiresAt,
+		&consumedAt,
+		&deliveredAt,
+		&st.CreatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("glink: consume desktop oauth state select: %w", err)
+	}
+
+	st.ExpiresAt = st.ExpiresAt.UTC()
+	st.CreatedAt = st.CreatedAt.UTC()
+	if consumedAt.Valid || !st.ExpiresAt.After(ts) {
+		return nil, nil
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE glink_desktop_oauth_states
+		SET consumed_at = $2
+		WHERE state_hash = $1
+	`, stateHash, ts); err != nil {
+		return nil, fmt.Errorf("glink: consume desktop oauth state update: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("glink: consume desktop oauth state commit: %w", err)
+	}
+	st.ConsumedAt = cloneTimePtr(&ts)
+	if deliveredAt.Valid {
+		t := deliveredAt.Time.UTC()
+		st.DeliveredAt = &t
+	}
+	return &st, nil
+}
+
+func (p *PostgresStore) CompleteDesktopOAuthState(ctx context.Context, stateHash, status, errorMsg string) error {
+	if strings.TrimSpace(stateHash) == "" {
+		return fmt.Errorf("glink: state hash is required")
+	}
+	if !isTerminalDesktopOAuthStatus(status) {
+		return fmt.Errorf("glink: invalid terminal desktop oauth status %q", status)
+	}
+	_, err := p.db.ExecContext(ctx, `
+		UPDATE glink_desktop_oauth_states
+		SET status = $2, error_msg = $3
+		WHERE state_hash = $1
+	`, stateHash, status, errorMsg)
+	if err != nil {
+		return fmt.Errorf("glink: complete desktop oauth state: %w", err)
+	}
+	return nil
+}
+
+func (p *PostgresStore) PollDesktopOAuthState(ctx context.Context, pollTokenHash, ownerID string, now time.Time) (*DesktopOAuthState, error) {
+	if err := validateOwnerID(ownerID); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(pollTokenHash) == "" {
+		return nil, nil
+	}
+	ts := now.UTC()
+
+	tx, err := p.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("glink: poll desktop oauth state begin tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var (
+		st          DesktopOAuthState
+		consumedAt  sql.NullTime
+		deliveredAt sql.NullTime
+	)
+	err = tx.QueryRowContext(ctx, `
+		SELECT state_hash, poll_token_hash, owner_id, code_verifier_enc,
+		       redirect_uri, deep_link_url, status, error_msg,
+		       expires_at, consumed_at, delivered_at, created_at
+		FROM glink_desktop_oauth_states
+		WHERE poll_token_hash = $1 AND owner_id = $2
+		FOR UPDATE
+	`, pollTokenHash, ownerID).Scan(
+		&st.StateHash,
+		&st.PollTokenHash,
+		&st.OwnerID,
+		&st.CodeVerifierEnc,
+		&st.RedirectURI,
+		&st.DeepLinkURL,
+		&st.Status,
+		&st.ErrorMsg,
+		&st.ExpiresAt,
+		&consumedAt,
+		&deliveredAt,
+		&st.CreatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("glink: poll desktop oauth state select: %w", err)
+	}
+
+	st.ExpiresAt = st.ExpiresAt.UTC()
+	st.CreatedAt = st.CreatedAt.UTC()
+	if deliveredAt.Valid || !st.ExpiresAt.After(ts) {
+		return nil, nil
+	}
+	if consumedAt.Valid {
+		t := consumedAt.Time.UTC()
+		st.ConsumedAt = &t
+	}
+
+	if isTerminalDesktopOAuthStatus(st.Status) {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE glink_desktop_oauth_states
+			SET delivered_at = $2
+			WHERE poll_token_hash = $1
+		`, pollTokenHash, ts); err != nil {
+			return nil, fmt.Errorf("glink: poll desktop oauth state mark delivered: %w", err)
+		}
+		st.DeliveredAt = cloneTimePtr(&ts)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("glink: poll desktop oauth state commit: %w", err)
+	}
+	return &st, nil
 }

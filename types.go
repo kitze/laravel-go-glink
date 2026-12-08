@@ -38,6 +38,17 @@ const (
 	CommentAuthorUser  = "user"
 )
 
+// DesktopTokenPrefix is the opaque token prefix minted by POST /desktop/auth/confirm.
+const DesktopTokenPrefix = "glk_desk_"
+
+// DesktopOAuthStatus values stored in glink_desktop_oauth_states and returned
+// by GET /desktop/oauth/poll.
+const (
+	DesktopOAuthStatusPending   = "pending"
+	DesktopOAuthStatusCompleted = "completed"
+	DesktopOAuthStatusFailed    = "failed"
+)
+
 // GlinkError represents a structured HTTP error from Glink or the BFF layer.
 type GlinkError struct {
 	Status  int    `json:"-"`
@@ -345,6 +356,48 @@ type ThreadWithState struct {
 type EmbedURLResponse struct {
 	URL       string     `json:"url"`
 	ExpiresAt *time.Time `json:"expiresAt,omitempty"`
+}
+
+// DesktopAuthStartInput is the request payload for POST /api/glink/desktop/auth/start.
+type DesktopAuthStartInput struct {
+	Email      string `json:"email"`
+	DeviceName string `json:"deviceName,omitempty"`
+}
+
+// DesktopAuthConfirmInput is the request payload for POST /api/glink/desktop/auth/confirm.
+type DesktopAuthConfirmInput struct {
+	ChallengeID string `json:"challengeId"`
+	Email       string `json:"email"`
+	Code        string `json:"code"`
+	DeviceName  string `json:"deviceName,omitempty"`
+}
+
+// DesktopAuthConfirmResponse is returned by POST /api/glink/desktop/auth/confirm.
+type DesktopAuthConfirmResponse struct {
+	Token     string    `json:"token"`
+	ExpiresAt time.Time `json:"expiresAt"`
+	Email     string    `json:"email"`
+	OwnerID   string    `json:"ownerId"`
+}
+
+// DesktopOAuthStartInput is the request payload for POST /api/glink/desktop/oauth/start.
+type DesktopOAuthStartInput struct {
+	DeepLinkScheme string `json:"deepLinkScheme,omitempty"`
+	ClaimToken     string `json:"claimToken,omitempty"`
+}
+
+// DesktopOAuthStartResponse is returned by POST /api/glink/desktop/oauth/start.
+type DesktopOAuthStartResponse struct {
+	AuthorizeURL string    `json:"authorizeUrl"`
+	PollToken    string    `json:"pollToken"`
+	ExpiresAt    time.Time `json:"expiresAt"`
+}
+
+// DesktopOAuthPollResponse is returned by GET /api/glink/desktop/oauth/poll.
+type DesktopOAuthPollResponse struct {
+	Status  string               `json:"status"`
+	Account *GlinkAccountProfile `json:"account,omitempty"`
+	Error   string               `json:"error,omitempty"`
 }
 
 // CreateUploadInput is the request payload for POST /api/external/uploads.

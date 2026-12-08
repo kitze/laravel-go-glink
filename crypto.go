@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,10 +21,11 @@ import (
 const (
 	cipherVersionPrefix = "v2:"
 
-	hkdfInfoOAuthTokens = "laravel-go-glink:oauth-tokens:v1"
-	hkdfInfoEmailProofs = "laravel-go-glink:email-proofs:v1"
-	hkdfInfoOAuthState  = "laravel-go-glink:oauth-state-cookie:v1"
-	minEncryptionSecret = 32
+	hkdfInfoOAuthTokens  = "laravel-go-glink:oauth-tokens:v1"
+	hkdfInfoEmailProofs  = "laravel-go-glink:email-proofs:v1"
+	hkdfInfoOAuthState   = "laravel-go-glink:oauth-state-cookie:v1"
+	hkdfInfoDesktopOAuth = "laravel-go-glink:desktop-oauth-verifier:v1"
+	minEncryptionSecret  = 32
 )
 
 var (
@@ -41,9 +43,10 @@ var (
 // EncryptionSecret for OAuth tokens at rest, email proofs at rest, and signed
 // HttpOnly OAuth state cookies.
 type Crypto struct {
-	oauthTokenAEAD cipher.AEAD
-	emailProofAEAD cipher.AEAD
-	oauthStateAEAD cipher.AEAD
+	oauthTokenAEAD   cipher.AEAD
+	emailProofAEAD   cipher.AEAD
+	oauthStateAEAD   cipher.AEAD
+	desktopOAuthAEAD cipher.AEAD
 }
 
 // NewCrypto creates a Crypto helper derived from secret via HKDF-SHA256.
@@ -70,11 +73,16 @@ func NewCrypto(secret string) (*Crypto, error) {
 	if err != nil {
 		return nil, err
 	}
+	desktopOAuthAEAD, err := deriveAES256GCM(secretBytes, hkdfInfoDesktopOAuth)
+	if err != nil {
+		return nil, err
+	}
 
 	return &Crypto{
-		oauthTokenAEAD: oauthAEAD,
-		emailProofAEAD: proofAEAD,
-		oauthStateAEAD: stateAEAD,
+		oauthTokenAEAD:   oauthAEAD,
+		emailProofAEAD:   proofAEAD,
+		oauthStateAEAD:   stateAEAD,
+		desktopOAuthAEAD: desktopOAuthAEAD,
 	}, nil
 }
 
@@ -169,6 +177,30 @@ func (c *Crypto) DecryptEmailProof(ownerID, ciphertext string) (string, error) {
 	return openString(c.emailProofAEAD, ciphertext, ownerAAD(hkdfInfoEmailProofs, ownerID))
 }
 
+// EncryptDesktopOAuthVerifier encrypts a PKCE code_verifier bound to ownerID
+// via AES-GCM associated data for RFC 8252 desktop OAuth flows.
+func (c *Crypto) EncryptDesktopOAuthVerifier(ownerID, verifier string) (string, error) {
+	if c == nil {
+		return "", ErrMissingEncryptionSecret
+	}
+	if err := validateOwnerID(ownerID); err != nil {
+		return "", err
+	}
+	return sealString(c.desktopOAuthAEAD, verifier, ownerAAD(hkdfInfoDesktopOAuth, ownerID))
+}
+
+// DecryptDesktopOAuthVerifier decrypts a stored desktop OAuth PKCE code_verifier
+// bound to ownerID.
+func (c *Crypto) DecryptDesktopOAuthVerifier(ownerID, ciphertext string) (string, error) {
+	if c == nil {
+		return "", ErrMissingEncryptionSecret
+	}
+	if err := validateOwnerID(ownerID); err != nil {
+		return "", err
+	}
+	return openString(c.desktopOAuthAEAD, ciphertext, ownerAAD(hkdfInfoDesktopOAuth, ownerID))
+}
+
 func ownerAAD(info, ownerID string) []byte {
 	return []byte(info + "\x00" + ownerID)
 }
@@ -248,6 +280,22 @@ func GenerateStateToken() (string, error) {
 		return "", fmt.Errorf("glink: generate state token: %w", err)
 	}
 	return base64.RawURLEncoding.EncodeToString(buf), nil
+}
+
+// GenerateDesktopSessionToken generates a 256-bit cryptographically random
+// desktop session Bearer token prefixed with glk_desk_.
+func GenerateDesktopSessionToken() (string, error) {
+	tok, err := GenerateStateToken()
+	if err != nil {
+		return "", fmt.Errorf("glink: generate desktop session token: %w", err)
+	}
+	return DesktopTokenPrefix + tok, nil
+}
+
+// SHA256Hex returns the lowercase hexadecimal SHA-256 digest of s.
+func SHA256Hex(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
 }
 
 // ConstantTimeEqual reports whether a and b are equal in constant time.

@@ -55,6 +55,39 @@ type EmailProofRecord struct {
 	UpdatedAt time.Time
 }
 
+// DesktopSession stores an opaque Bearer desktop session minted after
+// confirming a 6-digit email OTP code via POST /desktop/auth/confirm.
+type DesktopSession struct {
+	ID             string
+	TokenHash      string
+	OwnerID        string
+	Email          string
+	DeviceName     string
+	EmailProofEnc  string
+	ProofExpiresAt *time.Time
+	ExpiresAt      time.Time
+	RevokedAt      *time.Time
+	CreatedAt      time.Time
+	UpdatedAt      time.Time
+}
+
+// DesktopOAuthState tracks an RFC 8252 system-browser desktop OAuth PKCE flow
+// across POST /desktop/oauth/start, GET /account/callback, and GET /desktop/oauth/poll.
+type DesktopOAuthState struct {
+	StateHash       string
+	PollTokenHash   string
+	OwnerID         string
+	CodeVerifierEnc string
+	RedirectURI     string
+	DeepLinkURL     string
+	Status          string
+	ErrorMsg        string
+	ExpiresAt       time.Time
+	ConsumedAt      *time.Time
+	DeliveredAt     *time.Time
+	CreatedAt       time.Time
+}
+
 // Store persists host-app state for Glink integration: seen vs. read state,
 // encrypted OAuth account links, verified email proofs, and rolling upload quotas.
 type Store interface {
@@ -93,6 +126,33 @@ type Store interface {
 	// ReleaseUploadQuota refunds a previously reserved upload quota entry when
 	// the upstream upload creation fails (idempotent).
 	ReleaseUploadQuota(ctx context.Context, ownerID string, reservationID int64) error
+
+	// CreateDesktopSession inserts a newly minted desktop OTP session.
+	CreateDesktopSession(ctx context.Context, sess DesktopSession) error
+	// GetDesktopSessionByTokenHash returns the active (unrevoked, unexpired)
+	// desktop session matching tokenHash, or (nil, nil) if none exists.
+	GetDesktopSessionByTokenHash(ctx context.Context, tokenHash string) (*DesktopSession, error)
+	// TouchDesktopSession extends a non-revoked, unexpired desktop session's
+	// sliding expiration timestamp.
+	TouchDesktopSession(ctx context.Context, tokenHash string, newExpiresAt, now time.Time) error
+	// RevokeDesktopSessionByTokenHash revokes the desktop session matching
+	// tokenHash (idempotent).
+	RevokeDesktopSessionByTokenHash(ctx context.Context, tokenHash string, revokedAt time.Time) error
+
+	// CreateDesktopOAuthState inserts a pending RFC 8252 desktop OAuth flow row.
+	CreateDesktopOAuthState(ctx context.Context, st DesktopOAuthState) error
+	// ConsumeDesktopOAuthStateByStateHash atomically consumes (single-use) an
+	// unconsumed, unexpired desktop OAuth state row matching stateHash.
+	// Returns (nil, nil) if missing, already consumed, or expired.
+	ConsumeDesktopOAuthStateByStateHash(ctx context.Context, stateHash string, now time.Time) (*DesktopOAuthState, error)
+	// CompleteDesktopOAuthState updates a desktop OAuth state row to a terminal
+	// status ("completed" or "failed") with an optional error message.
+	CompleteDesktopOAuthState(ctx context.Context, stateHash, status, errorMsg string) error
+	// PollDesktopOAuthState looks up an unexpired, undelivered desktop OAuth state
+	// matching pollTokenHash AND ownerID. When the row is in a terminal status
+	// ("completed" or "failed"), it atomically marks delivered_at = now so the
+	// terminal poll token cannot be replayed.
+	PollDesktopOAuthState(ctx context.Context, pollTokenHash, ownerID string, now time.Time) (*DesktopOAuthState, error)
 }
 
 func validateOwnerID(ownerID string) error {
@@ -131,6 +191,14 @@ func dedupeNonEmptyIDs(ids []string) []string {
 
 func isValidItemKind(kind string) bool {
 	return kind == ItemKindChangelog || kind == ItemKindRequest
+}
+
+func isValidDesktopOAuthStatus(status string) bool {
+	return status == DesktopOAuthStatusPending || status == DesktopOAuthStatusCompleted || status == DesktopOAuthStatusFailed
+}
+
+func isTerminalDesktopOAuthStatus(status string) bool {
+	return status == DesktopOAuthStatusCompleted || status == DesktopOAuthStatusFailed
 }
 
 func cloneTimePtr(t *time.Time) *time.Time {

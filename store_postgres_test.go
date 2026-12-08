@@ -3,9 +3,12 @@ package glink_test
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -15,6 +18,8 @@ import (
 
 	_ "github.com/jackc/pgx/v5/stdlib"
 	glink "github.com/kitze/laravel-go-glink"
+	"go.laravel.com/routing"
+	"go.laravel.com/web"
 )
 
 func TestPostgresStoreNilDB(t *testing.T) {
@@ -56,7 +61,14 @@ func TestPostgresStoreIntegration(t *testing.T) {
 	}
 
 	// Clean slate for test tables.
-	for _, tbl := range []string{"glink_item_states", "glink_account_links", "glink_email_proofs", "glink_upload_quotas"} {
+	for _, tbl := range []string{
+		"glink_item_states",
+		"glink_account_links",
+		"glink_email_proofs",
+		"glink_upload_quotas",
+		"glink_desktop_sessions",
+		"glink_desktop_oauth_states",
+	} {
 		if _, err := db.ExecContext(ctx, "TRUNCATE TABLE "+tbl); err != nil {
 			t.Fatalf("truncate %s: %v", tbl, err)
 		}
@@ -332,5 +344,243 @@ func TestPostgresStoreIntegration(t *testing.T) {
 		FileName: "b.png", FileType: "image/png", FileSize: 500,
 	}); err == nil {
 		t.Fatal("expected 429 quota error on second upload on Postgres")
+	}
+
+	// 6. Desktop sessions on Postgres: create, get, touch, revoke, expired filter!
+	proofExp := t0.Add(24 * time.Hour)
+	if err := store.CreateDesktopSession(ctx, glink.DesktopSession{
+		ID:             "dsk_pg_1",
+		TokenHash:      glink.SHA256Hex("glk_desk_pg_tok_1"),
+		OwnerID:        "kitze/sotto:desk:abc123",
+		Email:          "pgdesk@example.com",
+		DeviceName:     "Mac Studio",
+		EmailProofEnc:  proofEnc,
+		ProofExpiresAt: &proofExp,
+		ExpiresAt:      t0.Add(30 * 24 * time.Hour),
+		CreatedAt:      t0,
+		UpdatedAt:      t0,
+	}); err != nil {
+		t.Fatalf("CreateDesktopSession on Postgres: %v", err)
+	}
+	gotDesk, err := store.GetDesktopSessionByTokenHash(ctx, glink.SHA256Hex("glk_desk_pg_tok_1"))
+	if err != nil || gotDesk == nil || gotDesk.OwnerID != "kitze/sotto:desk:abc123" || gotDesk.DeviceName != "Mac Studio" {
+		t.Fatalf("GetDesktopSessionByTokenHash on Postgres: %+v, err=%v", gotDesk, err)
+	}
+	newExp := t0.Add(45 * 24 * time.Hour)
+	if err := store.TouchDesktopSession(ctx, glink.SHA256Hex("glk_desk_pg_tok_1"), newExp, t0.Add(2*time.Hour)); err != nil {
+		t.Fatalf("TouchDesktopSession on Postgres: %v", err)
+	}
+	gotDesk, _ = store.GetDesktopSessionByTokenHash(ctx, glink.SHA256Hex("glk_desk_pg_tok_1"))
+	if gotDesk == nil || !gotDesk.ExpiresAt.Equal(newExp) {
+		t.Fatalf("expected touched expires_at=%v, got %+v", newExp, gotDesk)
+	}
+	if err := store.RevokeDesktopSessionByTokenHash(ctx, glink.SHA256Hex("glk_desk_pg_tok_1"), t0.Add(3*time.Hour)); err != nil {
+		t.Fatalf("RevokeDesktopSessionByTokenHash on Postgres: %v", err)
+	}
+	if gotDesk, err := store.GetDesktopSessionByTokenHash(ctx, glink.SHA256Hex("glk_desk_pg_tok_1")); err != nil || gotDesk != nil {
+		t.Fatalf("expected nil after revoke on Postgres, got %+v err=%v", gotDesk, err)
+	}
+
+	// 7. Desktop OAuth state on Postgres: atomic FOR UPDATE single-use consume & single-delivery poll!
+	if err := store.CreateDesktopOAuthState(ctx, glink.DesktopOAuthState{
+		StateHash:       glink.SHA256Hex("pg_oauth_state_1"),
+		PollTokenHash:   glink.SHA256Hex("pg_oauth_poll_1"),
+		OwnerID:         "kitze/sotto:rf:lic_pg",
+		CodeVerifierEnc: "enc_ver_pg",
+		RedirectURI:     "https://releaseflow.kitze.casa/api/glink/kitze/sotto/account/callback",
+		DeepLinkURL:     "sotto://glink-connected",
+		Status:          glink.DesktopOAuthStatusPending,
+		ExpiresAt:       t0.Add(10 * time.Minute),
+		CreatedAt:       t0,
+	}); err != nil {
+		t.Fatalf("CreateDesktopOAuthState on Postgres: %v", err)
+	}
+
+	var (
+		consumeWG    sync.WaitGroup
+		consumeCount atomic.Int32
+	)
+	for range 6 {
+		consumeWG.Add(1)
+		go func() {
+			defer consumeWG.Done()
+			row, err := store.ConsumeDesktopOAuthStateByStateHash(ctx, glink.SHA256Hex("pg_oauth_state_1"), t0.Add(time.Minute))
+			if err != nil {
+				t.Errorf("ConsumeDesktopOAuthStateByStateHash err: %v", err)
+				return
+			}
+			if row != nil {
+				consumeCount.Add(1)
+			}
+		}()
+	}
+	consumeWG.Wait()
+	if consumeCount.Load() != 1 {
+		t.Fatalf("expected exactly 1 FOR UPDATE consume on Postgres, got %d", consumeCount.Load())
+	}
+
+	// Wrong owner cannot poll!
+	if row, err := store.PollDesktopOAuthState(ctx, glink.SHA256Hex("pg_oauth_poll_1"), "kitze/mindy:rf:lic_pg", t0.Add(time.Minute)); err != nil || row != nil {
+		t.Fatalf("expected nil for wrong owner poll on Postgres, got %+v err=%v", row, err)
+	}
+	// Mark completed, then race 6 concurrent polls -> exactly 1 delivers terminal state!
+	if err := store.CompleteDesktopOAuthState(ctx, glink.SHA256Hex("pg_oauth_state_1"), glink.DesktopOAuthStatusCompleted, ""); err != nil {
+		t.Fatalf("CompleteDesktopOAuthState on Postgres: %v", err)
+	}
+	var (
+		pollWG    sync.WaitGroup
+		pollCount atomic.Int32
+	)
+	for range 6 {
+		pollWG.Add(1)
+		go func() {
+			defer pollWG.Done()
+			row, err := store.PollDesktopOAuthState(ctx, glink.SHA256Hex("pg_oauth_poll_1"), "kitze/sotto:rf:lic_pg", t0.Add(2*time.Minute))
+			if err != nil {
+				t.Errorf("PollDesktopOAuthState err: %v", err)
+				return
+			}
+			if row != nil && row.Status == glink.DesktopOAuthStatusCompleted {
+				pollCount.Add(1)
+			}
+		}()
+	}
+	pollWG.Wait()
+	if pollCount.Load() != 1 {
+		t.Fatalf("expected exactly 1 terminal poll delivery on Postgres, got %d", pollCount.Load())
+	}
+
+	// 8. MountMulti end-to-end OwnerScope isolation on shared Postgres DB!
+	mockSotto, srvSotto := newMockGlinkServer(t)
+	mockMindy, srvMindy := newMockGlinkServer(t)
+	pgNow := time.Now().UTC().Truncate(time.Second)
+	sharedResolver := func(r *http.Request) (*glink.Caller, error) {
+		if r.Header.Get("X-ReleaseFlow-License-Key") == "lic_pg_multi" {
+			return &glink.Caller{
+				UserID:        "rf:lic_pg_multi",
+				Email:         "multi@example.com",
+				EmailVerified: true,
+				IsTokenAuth:   true,
+			}, nil
+		}
+		return nil, nil
+	}
+	sottoSvc, err := glink.NewService(glink.Config{
+		BaseURL:                srvSotto.URL,
+		APIKey:                 mockSotto.apiKey,
+		ProjectID:              "proj_sotto",
+		OwnerScope:             "kitze/sotto:",
+		EncryptionSecret:       "pg-multi-secret-32-bytes-minimum-key!",
+		PublicBaseURL:          "https://releaseflow.kitze.casa",
+		EnableDesktopAuth:      true,
+		AllowedDeepLinkSchemes: []string{"sotto"},
+		Store:                  store,
+		Now:                    func() time.Time { return pgNow },
+		ResolveIdentity:        sharedResolver,
+	})
+	if err != nil {
+		t.Fatalf("NewService sotto pg: %v", err)
+	}
+	mindySvc, err := glink.NewService(glink.Config{
+		BaseURL:                srvMindy.URL,
+		APIKey:                 mockMindy.apiKey,
+		ProjectID:              "proj_mindy",
+		OwnerScope:             "kitze/mindy:",
+		EncryptionSecret:       "pg-multi-secret-32-bytes-minimum-key!",
+		PublicBaseURL:          "https://releaseflow.kitze.casa",
+		EnableDesktopAuth:      true,
+		AllowedDeepLinkSchemes: []string{"mindy"},
+		Store:                  store,
+		Now:                    func() time.Time { return pgNow },
+		ResolveIdentity:        sharedResolver,
+	})
+	if err != nil {
+		t.Fatalf("NewService mindy pg: %v", err)
+	}
+
+	rt := routing.New()
+	glink.MountMulti(rt, "/api/glink", func(_ context.Context, username, slug string) (*glink.Service, error) {
+		switch username + "/" + slug {
+		case "kitze/sotto":
+			return sottoSvc, nil
+		case "kitze/mindy":
+			return mindySvc, nil
+		default:
+			return nil, nil
+		}
+	})
+	wh, err := rt.Handler()
+	if err != nil {
+		t.Fatalf("MountMulti rt.Handler: %v", err)
+	}
+	mounted := &web.Kernel{Handler: wh}
+
+	// Mark chg_1 read on sotto -> mindy stays unread=2 on same Postgres table!
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/glink/kitze/sotto/changelogs/read", strings.NewReader(`{"ids":["chg_1"]}`))
+	req.Header.Set("X-ReleaseFlow-License-Key", "lic_pg_multi")
+	req.Header.Set("Content-Type", "application/json")
+	mounted.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("pg multi sotto mark read: %d %s", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/api/glink/kitze/sotto/status", nil)
+	req.Header.Set("X-ReleaseFlow-License-Key", "lic_pg_multi")
+	mounted.ServeHTTP(rec, req)
+	var stSotto glink.StatusResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &stSotto)
+	if stSotto.UnreadChangelogs != 1 {
+		t.Fatalf("expected sotto unread=1 on Postgres, got %+v", stSotto)
+	}
+
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/api/glink/kitze/mindy/status", nil)
+	req.Header.Set("X-ReleaseFlow-License-Key", "lic_pg_multi")
+	mounted.ServeHTTP(rec, req)
+	var stMindy glink.StatusResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &stMindy)
+	if stMindy.UnreadChangelogs != 2 {
+		t.Fatalf("expected mindy isolated unread=2 on Postgres, got %+v", stMindy)
+	}
+
+	// Full RFC 8252 desktop OAuth flow on MountMulti + Postgres: links sotto ONLY, mindy stays unlinked!
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/glink/kitze/sotto/desktop/oauth/start", strings.NewReader(`{"deepLinkScheme":"sotto"}`))
+	req.Header.Set("X-ReleaseFlow-License-Key", "lic_pg_multi")
+	req.Header.Set("Content-Type", "application/json")
+	mounted.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("pg multi desktop oauth start: %d %s", rec.Code, rec.Body.String())
+	}
+	var oauthStart glink.DesktopOAuthStartResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &oauthStart)
+	parsedAuth, _ := url.Parse(oauthStart.AuthorizeURL)
+	stateParam := parsedAuth.Query().Get("state")
+
+	rec = httptest.NewRecorder()
+	mounted.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/glink/kitze/sotto/account/callback?code=valid_auth_code&state="+url.QueryEscape(stateParam), nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("pg multi desktop oauth callback: %d %s", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/api/glink/kitze/sotto/desktop/oauth/poll?pollToken="+url.QueryEscape(oauthStart.PollToken), nil)
+	req.Header.Set("X-ReleaseFlow-License-Key", "lic_pg_multi")
+	mounted.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"status":"completed"`) {
+		t.Fatalf("pg multi desktop oauth poll: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Confirm mindy is still unlinked!
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/api/glink/kitze/mindy/status", nil)
+	req.Header.Set("X-ReleaseFlow-License-Key", "lic_pg_multi")
+	mounted.ServeHTTP(rec, req)
+	stMindy = glink.StatusResponse{}
+	_ = json.Unmarshal(rec.Body.Bytes(), &stMindy)
+	if stMindy.GlinkAccount != nil {
+		t.Fatalf("expected mindy account still nil (isolated from sotto), got %+v", stMindy.GlinkAccount)
 	}
 }

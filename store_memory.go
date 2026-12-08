@@ -3,6 +3,7 @@ package glink
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 )
@@ -25,21 +26,27 @@ type MemoryStore struct {
 	// Now optionally overrides the clock used for email proof expiry checks.
 	Now func() time.Time
 
-	mu           sync.RWMutex
-	itemStates   map[itemStateKey]ItemState
-	accountLinks map[string]AccountLink
-	emailProofs  map[string]EmailProofRecord
-	uploadQuotas map[string][]uploadQuotaEntry
-	nextQuotaID  int64
+	mu                 sync.RWMutex
+	itemStates         map[itemStateKey]ItemState
+	accountLinks       map[string]AccountLink
+	emailProofs        map[string]EmailProofRecord
+	uploadQuotas       map[string][]uploadQuotaEntry
+	desktopSessions    map[string]DesktopSession    // keyed by tokenHash
+	desktopOAuthStates map[string]DesktopOAuthState // keyed by stateHash
+	desktopOAuthByPoll map[string]string            // pollTokenHash -> stateHash
+	nextQuotaID        int64
 }
 
 // NewMemoryStore creates an initialized MemoryStore.
 func NewMemoryStore() *MemoryStore {
 	return &MemoryStore{
-		itemStates:   make(map[itemStateKey]ItemState),
-		accountLinks: make(map[string]AccountLink),
-		emailProofs:  make(map[string]EmailProofRecord),
-		uploadQuotas: make(map[string][]uploadQuotaEntry),
+		itemStates:         make(map[itemStateKey]ItemState),
+		accountLinks:       make(map[string]AccountLink),
+		emailProofs:        make(map[string]EmailProofRecord),
+		uploadQuotas:       make(map[string][]uploadQuotaEntry),
+		desktopSessions:    make(map[string]DesktopSession),
+		desktopOAuthStates: make(map[string]DesktopOAuthState),
+		desktopOAuthByPoll: make(map[string]string),
 	}
 }
 
@@ -325,4 +332,189 @@ func (m *MemoryStore) ReleaseUploadQuota(_ context.Context, ownerID string, rese
 		m.uploadQuotas[ownerID] = kept
 	}
 	return nil
+}
+
+func cloneDesktopSession(s DesktopSession) DesktopSession {
+	s.ProofExpiresAt = cloneTimePtr(s.ProofExpiresAt)
+	s.RevokedAt = cloneTimePtr(s.RevokedAt)
+	s.ExpiresAt = s.ExpiresAt.UTC()
+	s.CreatedAt = s.CreatedAt.UTC()
+	s.UpdatedAt = s.UpdatedAt.UTC()
+	return s
+}
+
+func cloneDesktopOAuthState(s DesktopOAuthState) DesktopOAuthState {
+	s.ExpiresAt = s.ExpiresAt.UTC()
+	s.ConsumedAt = cloneTimePtr(s.ConsumedAt)
+	s.DeliveredAt = cloneTimePtr(s.DeliveredAt)
+	s.CreatedAt = s.CreatedAt.UTC()
+	return s
+}
+
+func (m *MemoryStore) CreateDesktopSession(_ context.Context, sess DesktopSession) error {
+	if err := validateOwnerID(sess.OwnerID); err != nil {
+		return err
+	}
+	if strings.TrimSpace(sess.ID) == "" || strings.TrimSpace(sess.TokenHash) == "" || strings.TrimSpace(sess.Email) == "" {
+		return fmt.Errorf("glink: invalid desktop session")
+	}
+	now := m.now()
+	if sess.CreatedAt.IsZero() {
+		sess.CreatedAt = now
+	}
+	if sess.UpdatedAt.IsZero() {
+		sess.UpdatedAt = now
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, exists := m.desktopSessions[sess.TokenHash]; exists {
+		return fmt.Errorf("glink: duplicate desktop session token hash")
+	}
+	m.desktopSessions[sess.TokenHash] = cloneDesktopSession(sess)
+	return nil
+}
+
+func (m *MemoryStore) GetDesktopSessionByTokenHash(_ context.Context, tokenHash string) (*DesktopSession, error) {
+	if strings.TrimSpace(tokenHash) == "" {
+		return nil, nil
+	}
+	now := m.now()
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	sess, ok := m.desktopSessions[tokenHash]
+	if !ok || sess.RevokedAt != nil || !sess.ExpiresAt.After(now) {
+		return nil, nil
+	}
+	cp := cloneDesktopSession(sess)
+	return &cp, nil
+}
+
+func (m *MemoryStore) TouchDesktopSession(_ context.Context, tokenHash string, newExpiresAt, now time.Time) error {
+	if strings.TrimSpace(tokenHash) == "" {
+		return nil
+	}
+	ts := now.UTC()
+	exp := newExpiresAt.UTC()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	sess, ok := m.desktopSessions[tokenHash]
+	if !ok || sess.RevokedAt != nil || !sess.ExpiresAt.After(ts) {
+		return nil
+	}
+	sess.ExpiresAt = exp
+	sess.UpdatedAt = ts
+	m.desktopSessions[tokenHash] = sess
+	return nil
+}
+
+func (m *MemoryStore) RevokeDesktopSessionByTokenHash(_ context.Context, tokenHash string, revokedAt time.Time) error {
+	if strings.TrimSpace(tokenHash) == "" {
+		return nil
+	}
+	ts := revokedAt.UTC()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	sess, ok := m.desktopSessions[tokenHash]
+	if !ok {
+		return nil
+	}
+	if sess.RevokedAt == nil {
+		sess.RevokedAt = cloneTimePtr(&ts)
+	}
+	sess.UpdatedAt = ts
+	m.desktopSessions[tokenHash] = sess
+	return nil
+}
+
+func (m *MemoryStore) CreateDesktopOAuthState(_ context.Context, st DesktopOAuthState) error {
+	if err := validateOwnerID(st.OwnerID); err != nil {
+		return err
+	}
+	if strings.TrimSpace(st.StateHash) == "" || strings.TrimSpace(st.PollTokenHash) == "" || strings.TrimSpace(st.CodeVerifierEnc) == "" || strings.TrimSpace(st.RedirectURI) == "" {
+		return fmt.Errorf("glink: invalid desktop oauth state")
+	}
+	if st.Status == "" {
+		st.Status = DesktopOAuthStatusPending
+	}
+	if !isValidDesktopOAuthStatus(st.Status) {
+		return fmt.Errorf("glink: invalid desktop oauth status %q", st.Status)
+	}
+	if st.CreatedAt.IsZero() {
+		st.CreatedAt = m.now()
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, exists := m.desktopOAuthStates[st.StateHash]; exists {
+		return fmt.Errorf("glink: duplicate desktop oauth state hash")
+	}
+	if _, exists := m.desktopOAuthByPoll[st.PollTokenHash]; exists {
+		return fmt.Errorf("glink: duplicate desktop oauth poll token hash")
+	}
+	m.desktopOAuthStates[st.StateHash] = cloneDesktopOAuthState(st)
+	m.desktopOAuthByPoll[st.PollTokenHash] = st.StateHash
+	return nil
+}
+
+func (m *MemoryStore) ConsumeDesktopOAuthStateByStateHash(_ context.Context, stateHash string, now time.Time) (*DesktopOAuthState, error) {
+	if strings.TrimSpace(stateHash) == "" {
+		return nil, nil
+	}
+	ts := now.UTC()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	st, ok := m.desktopOAuthStates[stateHash]
+	if !ok || st.ConsumedAt != nil || !st.ExpiresAt.After(ts) {
+		return nil, nil
+	}
+	st.ConsumedAt = cloneTimePtr(&ts)
+	m.desktopOAuthStates[stateHash] = st
+	cp := cloneDesktopOAuthState(st)
+	return &cp, nil
+}
+
+func (m *MemoryStore) CompleteDesktopOAuthState(_ context.Context, stateHash, status, errorMsg string) error {
+	if strings.TrimSpace(stateHash) == "" {
+		return fmt.Errorf("glink: state hash is required")
+	}
+	if !isTerminalDesktopOAuthStatus(status) {
+		return fmt.Errorf("glink: invalid terminal desktop oauth status %q", status)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	st, ok := m.desktopOAuthStates[stateHash]
+	if !ok {
+		return nil
+	}
+	st.Status = status
+	st.ErrorMsg = errorMsg
+	m.desktopOAuthStates[stateHash] = st
+	return nil
+}
+
+func (m *MemoryStore) PollDesktopOAuthState(_ context.Context, pollTokenHash, ownerID string, now time.Time) (*DesktopOAuthState, error) {
+	if err := validateOwnerID(ownerID); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(pollTokenHash) == "" {
+		return nil, nil
+	}
+	ts := now.UTC()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	stateHash, ok := m.desktopOAuthByPoll[pollTokenHash]
+	if !ok {
+		return nil, nil
+	}
+	st, ok := m.desktopOAuthStates[stateHash]
+	if !ok || !ConstantTimeEqual(st.OwnerID, ownerID) || st.DeliveredAt != nil || !st.ExpiresAt.After(ts) {
+		return nil, nil
+	}
+	if isTerminalDesktopOAuthStatus(st.Status) {
+		st.DeliveredAt = cloneTimePtr(&ts)
+		m.desktopOAuthStates[stateHash] = st
+	}
+	cp := cloneDesktopOAuthState(st)
+	return &cp, nil
 }

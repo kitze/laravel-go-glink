@@ -3,6 +3,7 @@ package glink
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"sync"
@@ -32,12 +33,21 @@ const (
 )
 
 // Caller represents the authenticated host-application user resolved by
-// IdentityResolver.
+// IdentityResolver or by a glk_desk_ desktop session Bearer token.
 type Caller struct {
 	UserID        string
 	Email         string
 	EmailVerified bool
 	Name          string
+	// IsTokenAuth MUST ONLY be set true when the caller authenticated via
+	// explicit non-cookie request headers (e.g. Authorization: Bearer,
+	// glk_desk_ session, X-ReleaseFlow-License-Key, or Sizzy desktop token)
+	// and NEVER via ambient browser cookies. When true, browser-cookie CSRF
+	// checks (Origin / Sec-Fetch-Site) are bypassed while all auth, ownership,
+	// and rate-limit invariants remain strictly enforced.
+	IsTokenAuth bool
+
+	desktopEmailProof string
 }
 
 // IdentityResolver authenticates an incoming HTTP request to the host app.
@@ -99,6 +109,31 @@ type Config struct {
 	// DisableRoutes prevents Package.Register from auto-mounting HTTP routes.
 	DisableRoutes bool
 
+	// EnableDesktopAuth opts into self-service desktop OTP auth endpoints
+	// (POST /desktop/auth/start, POST /desktop/auth/confirm, DELETE /desktop/auth)
+	// and automatic Authorization: Bearer glk_desk_... session resolution.
+	// Defaults to false so web-only apps do not expose unauthenticated desktop OTP routes.
+	EnableDesktopAuth bool
+	// AllowedDeepLinkSchemes is the strict allowlist of lowercase custom URL
+	// schemes (matching ^[a-z][a-z0-9+.-]{0,31}$, e.g. "supermac", "sotto",
+	// "mindy", "sizzy") accepted by POST /desktop/oauth/start.
+	AllowedDeepLinkSchemes []string
+	// DesktopSessionTTL is the sliding lifetime for minted glk_desk_ desktop
+	// sessions (default: 30 days).
+	DesktopSessionTTL time.Duration
+	// OwnerScope is an optional namespace prefix (e.g. "kitze/sotto:") prepended
+	// to store owner IDs so multiple apps sharing one PostgreSQL database never
+	// collide item states, account links, desktop sessions, desktop OAuth states,
+	// or upload quotas.
+	OwnerScope string
+	// CORSAllowedOrigins is an optional allowlist of origins reflected by
+	// CORSMiddleware and ServeHTTP.
+	CORSAllowedOrigins []string
+	// AllowDesktopCORS reflects Electron / desktop webview origins (app://,
+	// file://, localhost / 127.0.0.1 / [::1]) without setting
+	// Access-Control-Allow-Credentials.
+	AllowDesktopCORS bool
+
 	// HTTPClient optionally overrides the *http.Client used by the default Client.
 	HTTPClient *http.Client
 	// Client optionally overrides the Glink External API client.
@@ -113,12 +148,15 @@ type Config struct {
 
 // Service implements the host-app Glink BFF logic and HTTP handlers.
 type Service struct {
-	cfg     Config
-	client  *Client
-	store   Store
-	crypto  *Crypto
-	now     func() time.Time
-	enabled bool
+	cfg                    Config
+	client                 *Client
+	store                  Store
+	crypto                 *Crypto
+	now                    func() time.Time
+	enabled                bool
+	allowedDeepLinkSchemes map[string]struct{}
+	corsAllowedOrigins     []string
+	desktopLimiter         *desktopOTPLimiter
 
 	// Fixed-size striped mutex table bounding memory while serializing per-owner
 	// OAuth refresh token rotations.
@@ -147,6 +185,23 @@ func NewService(cfg Config) (*Service, error) {
 	if cfg.UploadQuotaWindow <= 0 {
 		cfg.UploadQuotaWindow = DefaultUploadQuotaWindow
 	}
+	if cfg.DesktopSessionTTL <= 0 {
+		cfg.DesktopSessionTTL = DefaultDesktopSessionTTL
+	}
+	cfg.OwnerScope = strings.TrimSpace(cfg.OwnerScope)
+
+	allowedSchemes := make(map[string]struct{}, len(cfg.AllowedDeepLinkSchemes))
+	for _, raw := range cfg.AllowedDeepLinkSchemes {
+		scheme := strings.TrimSpace(raw)
+		if scheme == "" {
+			continue
+		}
+		if !isSafeDeepLinkScheme(scheme) {
+			return nil, fmt.Errorf("glink: invalid or disallowed deep link scheme %q", raw)
+		}
+		allowedSchemes[scheme] = struct{}{}
+	}
+
 	nowFn := cfg.Now
 	if nowFn == nil {
 		nowFn = time.Now
@@ -181,12 +236,15 @@ func NewService(cfg Config) (*Service, error) {
 	enabled := cfg.APIKey != "" || (cfg.Client != nil && cfg.Client.apiKey != "")
 
 	return &Service{
-		cfg:     cfg,
-		client:  client,
-		store:   store,
-		crypto:  cryptoHelper,
-		now:     nowFn,
-		enabled: enabled,
+		cfg:                    cfg,
+		client:                 client,
+		store:                  store,
+		crypto:                 cryptoHelper,
+		now:                    nowFn,
+		enabled:                enabled,
+		allowedDeepLinkSchemes: allowedSchemes,
+		corsAllowedOrigins:     normalizeAllowedOrigins(cfg.CORSAllowedOrigins),
+		desktopLimiter:         newDesktopOTPLimiter(),
 	}, nil
 }
 
@@ -222,6 +280,16 @@ func (p *Package) Register(app *laravel.Registrar) error {
 		TrustProxyHeaders: env.Bool("GLINK_TRUST_PROXY_HEADERS", false),
 		BasePath:          env.String("GLINK_BASE_PATH", DefaultBasePath),
 		SecureCookies:     env.Bool("GLINK_SECURE_COOKIES", false),
+		EnableDesktopAuth: env.Bool("GLINK_ENABLE_DESKTOP_AUTH", false),
+		OwnerScope:        env.String("GLINK_OWNER_SCOPE", ""),
+		AllowDesktopCORS:  env.Bool("GLINK_ALLOW_DESKTOP_CORS", false),
+	}
+	if rawSchemes := strings.TrimSpace(env.String("GLINK_ALLOWED_DEEP_LINK_SCHEMES", "")); rawSchemes != "" {
+		for _, part := range strings.Split(rawSchemes, ",") {
+			if trimmed := strings.TrimSpace(part); trimmed != "" {
+				cfg.AllowedDeepLinkSchemes = append(cfg.AllowedDeepLinkSchemes, trimmed)
+			}
+		}
 	}
 	for _, fn := range p.configure {
 		if fn != nil {
@@ -267,6 +335,22 @@ func (s *Service) Store() Store {
 // BasePath returns the configured BFF route prefix (default "/api/glink").
 func (s *Service) BasePath() string {
 	return s.cfg.BasePath
+}
+
+// OwnerScope returns the configured Store owner namespace prefix, if any.
+func (s *Service) OwnerScope() string {
+	return s.cfg.OwnerScope
+}
+
+func (s *Service) scopedOwnerID(ownerID string) string {
+	ownerID = strings.TrimSpace(ownerID)
+	if ownerID == "" {
+		return ""
+	}
+	if s.cfg.OwnerScope == "" || strings.HasPrefix(ownerID, s.cfg.OwnerScope) {
+		return ownerID
+	}
+	return s.cfg.OwnerScope + ownerID
 }
 
 type reportingAuth struct {
@@ -423,9 +507,10 @@ func (s *Service) resolveReportingAuth(ctx context.Context, caller *Caller, inli
 	if caller == nil || strings.TrimSpace(caller.UserID) == "" {
 		return nil, NewError(http.StatusUnauthorized, "UNAUTHORIZED", "Authentication required")
 	}
+	ownerID := s.scopedOwnerID(caller.UserID)
 
 	// (a) Linked Glink OAuth account takes precedence.
-	link, accessToken, err := s.resolveLinkedAccount(ctx, caller.UserID)
+	link, accessToken, err := s.resolveLinkedAccount(ctx, ownerID)
 	if err != nil {
 		// In soft status checks, if the linked token is invalid/revoked (401/400),
 		// degrade cleanly instead of breaking the whole status endpoint.
@@ -448,25 +533,31 @@ func (s *Service) resolveReportingAuth(ctx context.Context, caller *Caller, inli
 
 	callerEmail := normalizeEmail(caller.Email)
 
-	// (b) Host app verified email.
+	// (b) Host app verified email (or active desktop OTP session; attach unexpired
+	// desktop emailProof when present so Glink also verifies challenge provenance).
 	if caller.EmailVerified && callerEmail != "" {
+		var opts []CallOption
+		if caller.desktopEmailProof != "" {
+			opts = append(opts, WithEmailProof(caller.desktopEmailProof))
+		}
 		return &reportingAuth{
 			email:              callerEmail,
 			emailVerified:      true,
 			emailVerifiedByApp: true,
+			callOpts:           opts,
 		}, nil
 	}
 
 	// (c) Server-stored email OTP proof from /api/glink/verify/confirm.
 	if s.crypto != nil && callerEmail != "" {
-		rec, err := s.store.GetEmailProof(ctx, caller.UserID)
+		rec, err := s.store.GetEmailProof(ctx, ownerID)
 		if err != nil {
 			return nil, err
 		}
 		if rec != nil && rec.ExpiresAt.After(s.now().UTC()) {
 			proofEmail := normalizeEmail(rec.Email)
 			if proofEmail == callerEmail {
-				if proofPlain, err := s.crypto.DecryptEmailProof(caller.UserID, rec.ProofEnc); err == nil && strings.TrimSpace(proofPlain) != "" {
+				if proofPlain, err := s.crypto.DecryptEmailProof(ownerID, rec.ProofEnc); err == nil && strings.TrimSpace(proofPlain) != "" {
 					return &reportingAuth{
 						email:         proofEmail,
 						emailVerified: true,
@@ -535,7 +626,8 @@ func (s *Service) GetStatus(ctx context.Context, caller *Caller) (*StatusRespons
 	for i, ch := range changelogs {
 		changelogIDs[i] = ch.ID
 	}
-	changelogStates, err := s.store.GetItemStates(ctx, caller.UserID, ItemKindChangelog, changelogIDs)
+	ownerID := s.scopedOwnerID(caller.UserID)
+	changelogStates, err := s.store.GetItemStates(ctx, ownerID, ItemKindChangelog, changelogIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -562,7 +654,7 @@ func (s *Service) GetStatus(ctx context.Context, caller *Caller) (*StatusRespons
 		for i, item := range reqs {
 			reqIDs[i] = item.ID
 		}
-		reqStates, err := s.store.GetItemStates(ctx, caller.UserID, ItemKindRequest, reqIDs)
+		reqStates, err := s.store.GetItemStates(ctx, ownerID, ItemKindRequest, reqIDs)
 		if err != nil {
 			return nil, err
 		}
@@ -606,7 +698,7 @@ func (s *Service) ListChangelogs(ctx context.Context, caller *Caller, limit int)
 	for i, ch := range items {
 		ids[i] = ch.ID
 	}
-	states, err := s.store.GetItemStates(ctx, caller.UserID, ItemKindChangelog, ids)
+	states, err := s.store.GetItemStates(ctx, s.scopedOwnerID(caller.UserID), ItemKindChangelog, ids)
 	if err != nil {
 		return nil, err
 	}
@@ -653,7 +745,7 @@ func (s *Service) MarkChangelogsSeen(ctx context.Context, caller *Caller, ids []
 	if err != nil {
 		return 0, err
 	}
-	return s.store.MarkSeen(ctx, caller.UserID, ItemKindChangelog, targetIDs, s.now().UTC())
+	return s.store.MarkSeen(ctx, s.scopedOwnerID(caller.UserID), ItemKindChangelog, targetIDs, s.now().UTC())
 }
 
 // MarkChangelogsRead marks changelogs read_at AND seen_at (clears unread badge).
@@ -669,7 +761,7 @@ func (s *Service) MarkChangelogsRead(ctx context.Context, caller *Caller, ids []
 	if err != nil {
 		return 0, err
 	}
-	return s.store.MarkRead(ctx, caller.UserID, ItemKindChangelog, targetIDs, s.now().UTC())
+	return s.store.MarkRead(ctx, s.scopedOwnerID(caller.UserID), ItemKindChangelog, targetIDs, s.now().UTC())
 }
 
 // MarkChangelogsUnread clears read_at for the supplied changelog IDs.
@@ -692,7 +784,7 @@ func (s *Service) MarkChangelogsUnread(ctx context.Context, caller *Caller, ids 
 			return 0, NewError(http.StatusBadRequest, "INVALID_IDS", "Invalid changelog id")
 		}
 	}
-	return s.store.MarkUnread(ctx, caller.UserID, ItemKindChangelog, clean, s.now().UTC())
+	return s.store.MarkUnread(ctx, s.scopedOwnerID(caller.UserID), ItemKindChangelog, clean, s.now().UTC())
 }
 
 func (s *Service) resolveChangelogIDs(ctx context.Context, ids []string) ([]string, error) {
@@ -746,7 +838,7 @@ func (s *Service) ListRequests(ctx context.Context, caller *Caller, status strin
 	for i, item := range items {
 		ids[i] = item.ID
 	}
-	states, err := s.store.GetItemStates(ctx, caller.UserID, ItemKindRequest, ids)
+	states, err := s.store.GetItemStates(ctx, s.scopedOwnerID(caller.UserID), ItemKindRequest, ids)
 	if err != nil {
 		return nil, err
 	}
@@ -829,7 +921,7 @@ func (s *Service) CreateRequest(ctx context.Context, caller *Caller, in SubmitRe
 
 	// Auto-mark creator's initial state read so their own newly created request
 	// is never flagged unread.
-	_, _ = s.store.MarkRead(ctx, caller.UserID, ItemKindRequest, []string{created.ID}, s.now().UTC())
+	_, _ = s.store.MarkRead(ctx, s.scopedOwnerID(caller.UserID), ItemKindRequest, []string{created.ID}, s.now().UTC())
 	return created, nil
 }
 
@@ -849,18 +941,19 @@ func (s *Service) GetThread(ctx context.Context, caller *Caller, id string, mark
 		return nil, err
 	}
 
+	ownerID := s.scopedOwnerID(caller.UserID)
 	now := s.now().UTC()
 	if markRead {
-		if _, err := s.store.MarkRead(ctx, caller.UserID, ItemKindRequest, []string{thread.ID}, now); err != nil {
+		if _, err := s.store.MarkRead(ctx, ownerID, ItemKindRequest, []string{thread.ID}, now); err != nil {
 			return nil, err
 		}
 	} else {
-		if _, err := s.store.MarkSeen(ctx, caller.UserID, ItemKindRequest, []string{thread.ID}, now); err != nil {
+		if _, err := s.store.MarkSeen(ctx, ownerID, ItemKindRequest, []string{thread.ID}, now); err != nil {
 			return nil, err
 		}
 	}
 
-	states, err := s.store.GetItemStates(ctx, caller.UserID, ItemKindRequest, []string{thread.ID})
+	states, err := s.store.GetItemStates(ctx, ownerID, ItemKindRequest, []string{thread.ID})
 	if err != nil {
 		return nil, err
 	}
@@ -896,7 +989,7 @@ func (s *Service) MarkRequestRead(ctx context.Context, caller *Caller, id string
 	if err := validateRequestID(id); err != nil {
 		return err
 	}
-	_, err := s.store.MarkRead(ctx, caller.UserID, ItemKindRequest, []string{id}, s.now().UTC())
+	_, err := s.store.MarkRead(ctx, s.scopedOwnerID(caller.UserID), ItemKindRequest, []string{id}, s.now().UTC())
 	return err
 }
 
@@ -911,7 +1004,7 @@ func (s *Service) MarkRequestUnread(ctx context.Context, caller *Caller, id stri
 	if err := validateRequestID(id); err != nil {
 		return err
 	}
-	_, err := s.store.MarkUnread(ctx, caller.UserID, ItemKindRequest, []string{id}, s.now().UTC())
+	_, err := s.store.MarkUnread(ctx, s.scopedOwnerID(caller.UserID), ItemKindRequest, []string{id}, s.now().UTC())
 	return err
 }
 
@@ -951,7 +1044,7 @@ func (s *Service) CreateComment(ctx context.Context, caller *Caller, requestID s
 		return nil, err
 	}
 
-	_, _ = s.store.MarkRead(ctx, caller.UserID, ItemKindRequest, []string{requestID}, s.now().UTC())
+	_, _ = s.store.MarkRead(ctx, s.scopedOwnerID(caller.UserID), ItemKindRequest, []string{requestID}, s.now().UTC())
 	return comment, nil
 }
 
@@ -1014,9 +1107,10 @@ func (s *Service) CreateUpload(ctx context.Context, caller *Caller, in RequestUp
 		return nil, NewError(http.StatusRequestEntityTooLarge, "FILE_TOO_LARGE", "File exceeds maximum allowed size for its type")
 	}
 
+	ownerID := s.scopedOwnerID(caller.UserID)
 	allowed, _, reservationID, err := s.store.ReserveUploadQuota(
 		ctx,
-		caller.UserID,
+		ownerID,
 		in.FileSize,
 		s.cfg.UploadQuotaBytes,
 		s.cfg.UploadQuotaWindow,
@@ -1038,7 +1132,7 @@ func (s *Service) CreateUpload(ctx context.Context, caller *Caller, in RequestUp
 	if err != nil {
 		relCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-		_ = s.store.ReleaseUploadQuota(relCtx, caller.UserID, reservationID)
+		_ = s.store.ReleaseUploadQuota(relCtx, ownerID, reservationID)
 		return nil, err
 	}
 	return resp, nil
@@ -1087,7 +1181,8 @@ func (s *Service) VerifyConfirm(ctx context.Context, caller *Caller, challengeID
 		if s.crypto == nil {
 			return nil, NewError(http.StatusServiceUnavailable, "ENCRYPTION_UNCONFIGURED", "Glink encryption secret is not configured")
 		}
-		enc, err := s.crypto.EncryptEmailProof(caller.UserID, resp.EmailProof)
+		ownerID := s.scopedOwnerID(caller.UserID)
+		enc, err := s.crypto.EncryptEmailProof(ownerID, resp.EmailProof)
 		if err != nil {
 			return nil, err
 		}
@@ -1096,7 +1191,7 @@ func (s *Service) VerifyConfirm(ctx context.Context, caller *Caller, challengeID
 			proofEmail = email
 		}
 		if err := s.store.UpsertEmailProof(ctx, EmailProofRecord{
-			OwnerID:   caller.UserID,
+			OwnerID:   ownerID,
 			Email:     proofEmail,
 			ProofEnc:  enc,
 			ExpiresAt: resp.ExpiresAt.UTC(),
@@ -1114,7 +1209,7 @@ func (s *Service) UnlinkAccount(ctx context.Context, caller *Caller) error {
 	if caller == nil || strings.TrimSpace(caller.UserID) == "" {
 		return NewError(http.StatusUnauthorized, "UNAUTHORIZED", "Authentication required")
 	}
-	return s.store.DeleteAccountLink(ctx, caller.UserID)
+	return s.store.DeleteAccountLink(ctx, s.scopedOwnerID(caller.UserID))
 }
 
 // CreateClaimHandoff mints a 2-way claim handoff for verified unclaimed requests
@@ -1127,6 +1222,7 @@ func (s *Service) CreateClaimHandoff(ctx context.Context, caller *Caller) (*Clai
 		return nil, NewError(http.StatusUnauthorized, "UNAUTHORIZED", "Authentication required")
 	}
 
+	ownerID := s.scopedOwnerID(caller.UserID)
 	// Prefer the caller's host-verified email or verified OTP proof email for
 	// claiming guest requests created in this app; fall back to linked Glink email.
 	callerEmail := normalizeEmail(caller.Email)
@@ -1136,15 +1232,18 @@ func (s *Service) CreateClaimHandoff(ctx context.Context, caller *Caller) (*Clai
 	)
 	if caller.EmailVerified && callerEmail != "" {
 		email = callerEmail
+		if caller.desktopEmailProof != "" {
+			opts = append(opts, WithEmailProof(caller.desktopEmailProof))
+		}
 	} else if s.crypto != nil && callerEmail != "" {
-		rec, err := s.store.GetEmailProof(ctx, caller.UserID)
+		rec, err := s.store.GetEmailProof(ctx, ownerID)
 		if err != nil {
 			return nil, err
 		}
 		if rec != nil && rec.ExpiresAt.After(s.now().UTC()) {
 			proofEmail := normalizeEmail(rec.Email)
 			if proofEmail == callerEmail {
-				if plain, err := s.crypto.DecryptEmailProof(caller.UserID, rec.ProofEnc); err == nil && strings.TrimSpace(plain) != "" {
+				if plain, err := s.crypto.DecryptEmailProof(ownerID, rec.ProofEnc); err == nil && strings.TrimSpace(plain) != "" {
 					email = proofEmail
 					opts = append(opts, WithEmailProof(plain))
 				}
@@ -1152,7 +1251,7 @@ func (s *Service) CreateClaimHandoff(ctx context.Context, caller *Caller) (*Clai
 		}
 	}
 	if email == "" {
-		link, accessToken, err := s.resolveLinkedAccount(ctx, caller.UserID)
+		link, accessToken, err := s.resolveLinkedAccount(ctx, ownerID)
 		if err != nil {
 			return nil, err
 		}
@@ -1184,7 +1283,7 @@ func (s *Service) PreviewClaim(ctx context.Context, caller *Caller, handoffToken
 	if strings.TrimSpace(handoffToken) == "" {
 		return nil, NewError(http.StatusBadRequest, "HANDOFF_TOKEN_REQUIRED", "handoffToken is required")
 	}
-	link, accessToken, err := s.resolveLinkedAccount(ctx, caller.UserID)
+	link, accessToken, err := s.resolveLinkedAccount(ctx, s.scopedOwnerID(caller.UserID))
 	if err != nil {
 		return nil, err
 	}
@@ -1206,7 +1305,7 @@ func (s *Service) ConfirmClaim(ctx context.Context, caller *Caller, in ClaimConf
 	if strings.TrimSpace(in.HandoffToken) == "" {
 		return nil, NewError(http.StatusBadRequest, "HANDOFF_TOKEN_REQUIRED", "handoffToken is required")
 	}
-	link, accessToken, err := s.resolveLinkedAccount(ctx, caller.UserID)
+	link, accessToken, err := s.resolveLinkedAccount(ctx, s.scopedOwnerID(caller.UserID))
 	if err != nil {
 		return nil, err
 	}

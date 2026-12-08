@@ -24,32 +24,70 @@ func Mount(router *routing.Router, svc *Service) {
 	}
 	h := web.WrapHandler(svc.Handler())
 	g := router.Prefix(svc.BasePath())
+	mountBFFRoutes(g, h, "glink.")
+}
 
-	g.Get("/status", h).Name("glink.status")
-	g.Get("/changelogs", h).Name("glink.changelogs.index")
-	g.Post("/changelogs/seen", h).Name("glink.changelogs.seen")
-	g.Post("/changelogs/read", h).Name("glink.changelogs.read")
-	g.Delete("/changelogs/read", h).Name("glink.changelogs.unread")
-	g.Post("/changelogs/unread", h).Name("glink.changelogs.unread.post")
-	g.Get("/requests", h).Name("glink.requests.index")
-	g.Post("/requests", h).Name("glink.requests.create")
-	g.Get("/requests/{id}", h).Name("glink.requests.show")
-	g.Post("/requests/{id}/read", h).Name("glink.requests.read")
-	g.Delete("/requests/{id}/read", h).Name("glink.requests.unread")
-	g.Post("/requests/{id}/unread", h).Name("glink.requests.unread.post")
-	g.Post("/requests/{id}/comments", h).Name("glink.requests.comments.create")
-	g.Post("/requests/{id}/close", h).Name("glink.requests.close")
-	g.Post("/requests/{id}/reopen", h).Name("glink.requests.reopen")
-	g.Post("/uploads", h).Name("glink.uploads.create")
-	g.Post("/verify/start", h).Name("glink.verify.start")
-	g.Post("/verify/confirm", h).Name("glink.verify.confirm")
-	g.Get("/account/connect", h).Name("glink.account.connect")
-	g.Get("/account/callback", h).Name("glink.account.callback")
-	g.Delete("/account", h).Name("glink.account.disconnect")
-	g.Post("/account/claim-handoff", h).Name("glink.account.claim_handoff")
-	g.Post("/account/claim/preview", h).Name("glink.account.claim_preview")
-	g.Post("/account/claim/confirm", h).Name("glink.account.claim_confirm")
-	g.Get("/embed-url", h).Name("glink.embed_url")
+func mountBFFRoutes(g *routing.Router, h web.Handler, namePrefix string) {
+	g.Get("/status", h).Name(namePrefix + "status")
+	g.Get("/changelogs", h).Name(namePrefix + "changelogs.index")
+	g.Post("/changelogs/seen", h).Name(namePrefix + "changelogs.seen")
+	g.Post("/changelogs/read", h).Name(namePrefix + "changelogs.read")
+	g.Delete("/changelogs/read", h).Name(namePrefix + "changelogs.unread")
+	g.Post("/changelogs/unread", h).Name(namePrefix + "changelogs.unread.post")
+	g.Get("/requests", h).Name(namePrefix + "requests.index")
+	g.Post("/requests", h).Name(namePrefix + "requests.create")
+	g.Get("/requests/{id}", h).Name(namePrefix + "requests.show")
+	g.Post("/requests/{id}/read", h).Name(namePrefix + "requests.read")
+	g.Delete("/requests/{id}/read", h).Name(namePrefix + "requests.unread")
+	g.Post("/requests/{id}/unread", h).Name(namePrefix + "requests.unread.post")
+	g.Post("/requests/{id}/comments", h).Name(namePrefix + "requests.comments.create")
+	g.Post("/requests/{id}/close", h).Name(namePrefix + "requests.close")
+	g.Post("/requests/{id}/reopen", h).Name(namePrefix + "requests.reopen")
+	g.Post("/uploads", h).Name(namePrefix + "uploads.create")
+	g.Post("/verify/start", h).Name(namePrefix + "verify.start")
+	g.Post("/verify/confirm", h).Name(namePrefix + "verify.confirm")
+	g.Get("/account/connect", h).Name(namePrefix + "account.connect")
+	g.Get("/account/callback", h).Name(namePrefix + "account.callback")
+	g.Delete("/account", h).Name(namePrefix + "account.disconnect")
+	g.Post("/account/claim-handoff", h).Name(namePrefix + "account.claim_handoff")
+	g.Post("/account/claim/preview", h).Name(namePrefix + "account.claim_preview")
+	g.Post("/account/claim/confirm", h).Name(namePrefix + "account.claim_confirm")
+	g.Get("/embed-url", h).Name(namePrefix + "embed_url")
+	g.Post("/desktop/auth/start", h).Name(namePrefix + "desktop.auth.start")
+	g.Post("/desktop/auth/confirm", h).Name(namePrefix + "desktop.auth.confirm")
+	g.Delete("/desktop/auth", h).Name(namePrefix + "desktop.auth.revoke")
+	g.Post("/desktop/oauth/start", h).Name(namePrefix + "desktop.oauth.start")
+	g.Get("/desktop/oauth/poll", h).Name(namePrefix + "desktop.oauth.poll")
+
+	for _, p := range []string{
+		"/status",
+		"/changelogs",
+		"/changelogs/seen",
+		"/changelogs/read",
+		"/changelogs/unread",
+		"/requests",
+		"/requests/{id}",
+		"/requests/{id}/read",
+		"/requests/{id}/unread",
+		"/requests/{id}/comments",
+		"/requests/{id}/close",
+		"/requests/{id}/reopen",
+		"/uploads",
+		"/verify/start",
+		"/verify/confirm",
+		"/account",
+		"/account/claim-handoff",
+		"/account/claim/preview",
+		"/account/claim/confirm",
+		"/embed-url",
+		"/desktop/auth/start",
+		"/desktop/auth/confirm",
+		"/desktop/auth",
+		"/desktop/oauth/start",
+		"/desktop/oauth/poll",
+	} {
+		g.Options(p, h)
+	}
 }
 
 // Handler returns a standard net/http.Handler serving all /api/glink/* endpoints.
@@ -64,7 +102,11 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	subpath := extractSubpath(r.URL.Path, s.cfg.BasePath)
+	if applyCORSHeaders(w, r, s.corsAllowedOrigins, s.cfg.AllowDesktopCORS) {
+		return
+	}
+
+	subpath := extractSubpath(r.URL.Path, s.effectiveBasePath(r))
 
 	switch {
 	case subpath == "/status":
@@ -176,6 +218,36 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		s.handleEmbedURL(w, r)
 
+	case subpath == "/desktop/auth/start":
+		if !requireMethod(w, r, http.MethodPost) {
+			return
+		}
+		s.handleDesktopAuthStart(w, r)
+
+	case subpath == "/desktop/auth/confirm":
+		if !requireMethod(w, r, http.MethodPost) {
+			return
+		}
+		s.handleDesktopAuthConfirm(w, r)
+
+	case subpath == "/desktop/auth":
+		if !requireMethod(w, r, http.MethodDelete) {
+			return
+		}
+		s.handleDesktopAuthRevoke(w, r)
+
+	case subpath == "/desktop/oauth/start":
+		if !requireMethod(w, r, http.MethodPost) {
+			return
+		}
+		s.handleDesktopOAuthStart(w, r)
+
+	case subpath == "/desktop/oauth/poll":
+		if !requireMethod(w, r, http.MethodGet) {
+			return
+		}
+		s.handleDesktopOAuthPoll(w, r)
+
 	default:
 		writeBFFError(w, NewError(http.StatusNotFound, "NOT_FOUND", "Endpoint not found"))
 	}
@@ -247,14 +319,7 @@ func (s *Service) dispatchRequestSubroute(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Service) authenticate(w http.ResponseWriter, r *http.Request) (*Caller, bool) {
-	if !s.checkCSRF(w, r) {
-		return nil, false
-	}
-	if s.cfg.ResolveIdentity == nil {
-		writeBFFError(w, NewError(http.StatusInternalServerError, "IDENTITY_RESOLVER_UNCONFIGURED", "IdentityResolver is not configured"))
-		return nil, false
-	}
-	caller, err := s.cfg.ResolveIdentity(r)
+	caller, err := s.ResolveCaller(r)
 	if err != nil {
 		writeBFFError(w, err)
 		return nil, false
@@ -263,15 +328,26 @@ func (s *Service) authenticate(w http.ResponseWriter, r *http.Request) (*Caller,
 		writeBFFError(w, NewError(http.StatusUnauthorized, "UNAUTHORIZED", "Authentication required"))
 		return nil, false
 	}
+	if !s.checkCSRF(w, r, caller) {
+		return nil, false
+	}
 	return caller, true
 }
 
-func (s *Service) checkCSRF(w http.ResponseWriter, r *http.Request) bool {
+func (s *Service) checkCSRF(w http.ResponseWriter, r *http.Request, caller *Caller) bool {
 	if s.cfg.DisableCSRFCheck {
 		return true
 	}
 	switch r.Method {
 	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return true
+	}
+
+	// Non-cookie token authentication (Bearer glk_desk_, ReleaseFlow license
+	// headers, Sizzy desktop tokens) is immune to ambient browser cookie CSRF,
+	// so skip Sec-Fetch-Site / Origin checks while keeping full strict cookie
+	// CSRF enforcement for all cookie-authenticated callers.
+	if caller != nil && caller.IsTokenAuth {
 		return true
 	}
 
@@ -617,11 +693,12 @@ func (s *Service) handleAccountConnect(w http.ResponseWriter, r *http.Request) {
 	popup := parseBoolParam(r.URL.Query().Get("popup"))
 	returnTo := SafeReturnTo(r.URL.Query().Get("returnTo"))
 	redirectURI := s.callbackURL(r)
+	ownerID := s.scopedOwnerID(caller.UserID)
 
 	sealed, err := s.crypto.SealOAuthState(OAuthStatePayload{
 		State:        state,
 		CodeVerifier: verifier,
-		OwnerID:      caller.UserID,
+		OwnerID:      ownerID,
 		RedirectURI:  redirectURI,
 		ReturnTo:     returnTo,
 		Popup:        popup,
@@ -635,7 +712,7 @@ func (s *Service) handleAccountConnect(w http.ResponseWriter, r *http.Request) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     s.cfg.OAuthCookieName,
 		Value:    sealed,
-		Path:     s.cfg.BasePath + "/account",
+		Path:     s.effectiveBasePath(r) + "/account",
 		HttpOnly: true,
 		Secure:   s.isSecureRequest(r),
 		SameSite: http.SameSiteLaxMode,
@@ -663,12 +740,45 @@ func (s *Service) handleAccountCallback(w http.ResponseWriter, r *http.Request) 
 		writeBFFError(w, err)
 		return
 	}
-	caller, ok := s.authenticate(w, r)
-	if !ok {
-		return
-	}
 	if s.crypto == nil {
 		writeBFFError(w, NewError(http.StatusServiceUnavailable, "ENCRYPTION_UNCONFIGURED", "Glink encryption secret is not configured"))
+		return
+	}
+
+	now := s.now().UTC()
+	queryState := strings.TrimSpace(r.URL.Query().Get("state"))
+
+	// Check whether this callback matches a valid browser OAuth state cookie.
+	var (
+		cookiePayload *OAuthStatePayload
+		hasCookie     bool
+	)
+	if cookie, err := r.Cookie(s.cfg.OAuthCookieName); err == nil && strings.TrimSpace(cookie.Value) != "" {
+		hasCookie = true
+		if opened, err := s.crypto.OpenOAuthStateAt(cookie.Value, now); err == nil {
+			cookiePayload = opened
+		}
+	}
+
+	browserCookieMatchesState := cookiePayload != nil && queryState != "" && ConstantTimeEqual(cookiePayload.State, queryState)
+
+	// RFC 8252 Desktop OAuth callback: system browser does NOT have desktop auth
+	// tokens or a matching browser state cookie. Atomically consume the single-use
+	// desktop state by SHA-256(state) if present.
+	if !browserCookieMatchesState && queryState != "" {
+		desktopRow, err := s.store.ConsumeDesktopOAuthStateByStateHash(r.Context(), SHA256Hex(queryState), now)
+		if err != nil {
+			writeBFFError(w, err)
+			return
+		}
+		if desktopRow != nil {
+			s.handleDesktopOAuthCallback(w, r, desktopRow, now)
+			return
+		}
+	}
+
+	caller, ok := s.authenticate(w, r)
+	if !ok {
 		return
 	}
 
@@ -676,7 +786,7 @@ func (s *Service) handleAccountCallback(w http.ResponseWriter, r *http.Request) 
 	clearCookie := &http.Cookie{
 		Name:     s.cfg.OAuthCookieName,
 		Value:    "",
-		Path:     s.cfg.BasePath + "/account",
+		Path:     s.effectiveBasePath(r) + "/account",
 		HttpOnly: true,
 		Secure:   s.isSecureRequest(r),
 		SameSite: http.SameSiteLaxMode,
@@ -686,23 +796,22 @@ func (s *Service) handleAccountCallback(w http.ResponseWriter, r *http.Request) 
 
 	queryPopup := parseBoolParam(r.URL.Query().Get("popup"))
 
-	cookie, err := r.Cookie(s.cfg.OAuthCookieName)
-	if err != nil || strings.TrimSpace(cookie.Value) == "" {
+	if !hasCookie {
 		writeOAuthCallbackError(w, queryPopup, http.StatusBadRequest, "MISSING_OAUTH_STATE", "Missing OAuth state cookie")
 		return
 	}
-
-	now := s.now().UTC()
-	payload, err := s.crypto.OpenOAuthStateAt(cookie.Value, now)
-	if err != nil {
+	if cookiePayload == nil {
 		writeOAuthCallbackError(w, queryPopup, http.StatusBadRequest, "INVALID_OAUTH_STATE", "Invalid or expired OAuth state cookie")
 		return
 	}
+	payload := cookiePayload
 	isPopup := payload.Popup || queryPopup
+
+	ownerID := s.scopedOwnerID(caller.UserID)
 
 	// Login-CSRF protection: verify the authenticated host caller finishing OAuth
 	// is the exact same user who initiated /account/connect.
-	if !ConstantTimeEqual(payload.OwnerID, caller.UserID) {
+	if !ConstantTimeEqual(payload.OwnerID, ownerID) {
 		writeOAuthCallbackError(w, isPopup, http.StatusForbidden, "LOGIN_CSRF_MISMATCH", "OAuth callback user does not match initiator")
 		return
 	}
@@ -716,7 +825,6 @@ func (s *Service) handleAccountCallback(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	queryState := strings.TrimSpace(r.URL.Query().Get("state"))
 	if queryState == "" || !ConstantTimeEqual(payload.State, queryState) {
 		writeOAuthCallbackError(w, isPopup, http.StatusBadRequest, "OAUTH_STATE_MISMATCH", "OAuth state mismatch")
 		return
@@ -749,12 +857,12 @@ func (s *Service) handleAccountCallback(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	accessEnc, err := s.crypto.EncryptOAuthToken(caller.UserID, tokResp.AccessToken)
+	accessEnc, err := s.crypto.EncryptOAuthToken(ownerID, tokResp.AccessToken)
 	if err != nil {
 		writeBFFError(w, err)
 		return
 	}
-	refreshEnc, err := s.crypto.EncryptOAuthToken(caller.UserID, tokResp.RefreshToken)
+	refreshEnc, err := s.crypto.EncryptOAuthToken(ownerID, tokResp.RefreshToken)
 	if err != nil {
 		writeBFFError(w, err)
 		return
@@ -771,7 +879,7 @@ func (s *Service) handleAccountCallback(w http.ResponseWriter, r *http.Request) 
 	}
 
 	link := AccountLink{
-		OwnerID:         caller.UserID,
+		OwnerID:         ownerID,
 		GlinkUserID:     tokResp.User.ID,
 		GlinkUsername:   tokResp.User.Username,
 		GlinkName:       tokResp.User.Name,
@@ -900,9 +1008,19 @@ func (s *Service) handleEmbedURL(w http.ResponseWriter, r *http.Request) {
 	writeBFFJSON(w, http.StatusOK, resp)
 }
 
+func (s *Service) effectiveBasePath(r *http.Request) string {
+	if r != nil {
+		if mounted := mountedBasePathFromContext(r.Context()); mounted != "" {
+			return mounted
+		}
+	}
+	return s.cfg.BasePath
+}
+
 func (s *Service) callbackURL(r *http.Request) string {
+	basePath := s.effectiveBasePath(r)
 	if s.cfg.PublicBaseURL != "" {
-		return s.cfg.PublicBaseURL + s.cfg.BasePath + "/account/callback"
+		return s.cfg.PublicBaseURL + basePath + "/account/callback"
 	}
 	scheme := "http"
 	if s.isSecureRequest(r) {
@@ -919,7 +1037,7 @@ func (s *Service) callbackURL(r *http.Request) string {
 			}
 		}
 	}
-	return scheme + "://" + host + s.cfg.BasePath + "/account/callback"
+	return scheme + "://" + host + basePath + "/account/callback"
 }
 
 func (s *Service) isSecureRequest(r *http.Request) bool {

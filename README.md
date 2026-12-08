@@ -9,6 +9,8 @@ Reusable [Laravel for Go](https://go.laravel.com) (`v0.2.0`) and `net/http` back
 - **Zero email spoofing** — never reads email from browser JSON or query strings. Authorizes via (a) linked Glink OAuth Bearer token (with automatic token refresh + rotation persistence), (b) host-verified `Caller.Email`, or (c) server-stored encrypted OTP email proof.
 - **HKDF-SHA256 + AES-256-GCM encryption** — domain-separated encryption at rest for OAuth tokens and email proofs, encrypted `HttpOnly` OAuth state cookies with Login-CSRF `owner_id` verification, PKCE S256 helpers, and open-redirect-proof `SafeReturnTo`.
 - **Rolling 24h per-user upload quotas** — MIME/size allowlist enforcement + Postgres advisory-lock-protected rolling quota reservations (`429 UPLOAD_QUOTA_EXCEEDED`).
+- **Desktop Mode** (`EnableDesktopAuth`, `Caller.IsTokenAuth`, `AllowedDeepLinkSchemes`, `CORSMiddleware`) — non-cookie Bearer/license auth with safe CSRF bypass, opt-in self-service 6-digit email OTP `glk_desk_` sliding sessions (with local 60s/email + 10/hr/IP rate limiting), and RFC 8252 system-browser OAuth + PKCE S256 with atomic single-use callback state and owner-bound polling.
+- **Multi-App Dynamic Mount** (`MountMulti`, `NewMultiHandler`, `Config.OwnerScope`) — serve `/api/glink/{username}/{slug}/*` for multiple projects out of one shared PostgreSQL database with complete owner namespace isolation.
 - **Graceful disabled mode** — when `GLINK_API_KEY` is unset, `GET /api/glink/status` cleanly returns `{ "enabled": false, ... }`.
 
 ## Installation
@@ -81,6 +83,10 @@ mux.Handle("/api/glink/", svc.Handler())
 | `GLINK_TRUST_PROXY_HEADERS` | `false` | Opt into reading `X-Forwarded-Host` / `X-Forwarded-Proto` when `PublicBaseURL` is empty |
 | `GLINK_BASE_PATH` | `/api/glink` | BFF route prefix |
 | `GLINK_SECURE_COOKIES` | `false` | Force `Secure` flag on OAuth state cookies |
+| `GLINK_ENABLE_DESKTOP_AUTH` | `false` | Opt into `/desktop/auth/*` OTP sessions and `glk_desk_` Bearer auth |
+| `GLINK_ALLOWED_DEEP_LINK_SCHEMES` | `""` | Comma-separated lowercase custom deep-link schemes allowed for `/desktop/oauth/start` |
+| `GLINK_OWNER_SCOPE` | `""` | Optional store owner namespace prefix (e.g. `kitze/sotto:`) for shared-DB multi-app isolation |
+| `GLINK_ALLOW_DESKTOP_CORS` | `false` | Reflect Electron/desktop origins (`app://`, `file://`, `localhost`) without credentials |
 
 ## BFF Endpoints (`/api/glink/*`)
 
@@ -109,6 +115,11 @@ mux.Handle("/api/glink/", svc.Handler())
 | `POST /api/glink/account/claim/preview` | Preview claimable requests (requires linked Glink account) |
 | `POST /api/glink/account/claim/confirm` | Atomically claim / dismiss requests (requires linked Glink account) |
 | `GET /api/glink/embed-url` | Build themed embed URL (`widget`, `create-request`, `changelog-summary`, `version-summary`) |
+| `POST /api/glink/desktop/auth/start` | Start 6-digit desktop email OTP challenge (requires `EnableDesktopAuth`) |
+| `POST /api/glink/desktop/auth/confirm` | Confirm desktop OTP and mint sliding `glk_desk_` Bearer session |
+| `DELETE /api/glink/desktop/auth` | Revoke active `glk_desk_` desktop session |
+| `POST /api/glink/desktop/oauth/start` | Start RFC 8252 system-browser OAuth + PKCE flow (`{ authorizeUrl, pollToken, expiresAt }`) |
+| `GET /api/glink/desktop/oauth/poll` | Poll RFC 8252 desktop OAuth completion (strictly bound to initiating owner) |
 
 ## License
 
