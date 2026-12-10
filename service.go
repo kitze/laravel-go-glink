@@ -166,6 +166,7 @@ type Service struct {
 	corsAllowedOrigins     []string
 	corsAllowedHeaders     string
 	desktopLimiter         *desktopOTPLimiter
+	newsletterLimiter      *newsletterLimiter
 
 	// Fixed-size striped mutex table bounding memory while serializing per-owner
 	// OAuth refresh token rotations.
@@ -258,6 +259,7 @@ func NewService(cfg Config) (*Service, error) {
 		corsAllowedOrigins:     normalizeAllowedOrigins(cfg.CORSAllowedOrigins),
 		corsAllowedHeaders:     buildCORSAllowedHeaders(cfg.CORSAllowedHeaders),
 		desktopLimiter:         newDesktopOTPLimiter(),
+		newsletterLimiter:      newNewsletterLimiter(),
 	}, nil
 }
 
@@ -702,6 +704,13 @@ func (s *Service) GetStatus(ctx context.Context, caller *Caller) (*StatusRespons
 
 // ListChangelogs fetches public changelogs annotated with per-user seen/read state.
 func (s *Service) ListChangelogs(ctx context.Context, caller *Caller, limit int) (*ChangelogsResponse, error) {
+	return s.ListChangelogsWithOptions(ctx, caller, ChangelogFilter{Limit: limit})
+}
+
+// ListChangelogsWithOptions fetches public changelogs scoped by release channel,
+// app slug, visibility mode ("cumulative" | "exact"), and limit, annotated with
+// per-user seen/read state.
+func (s *Service) ListChangelogsWithOptions(ctx context.Context, caller *Caller, opts ChangelogFilter) (*ChangelogsResponse, error) {
 	if err := s.requireEnabled(); err != nil {
 		return nil, err
 	}
@@ -709,7 +718,7 @@ func (s *Service) ListChangelogs(ctx context.Context, caller *Caller, limit int)
 		return nil, NewError(http.StatusUnauthorized, "UNAUTHORIZED", "Authentication required")
 	}
 
-	items, err := s.client.ListChangelogs(ctx, limit)
+	items, err := s.client.ListChangelogsWithOptions(ctx, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -750,6 +759,51 @@ func (s *Service) ListChangelogs(ctx context.Context, caller *Caller, limit int)
 		UnseenCount: unseenCount,
 		UnreadCount: unreadCount,
 	}, nil
+}
+
+// SubscribeNewsletter validates input, applies local IP/email rate limiting, and
+// forwards { email, firstName, honeypot } to Glink's public newsletter endpoint
+// scoped strictly to this Service's configured project (never trusting client-supplied
+// username or projectSlug overrides).
+func (s *Service) SubscribeNewsletter(ctx context.Context, clientIP string, in NewsletterSubscribeInput) (*NewsletterSubscribeResponse, time.Duration, error) {
+	if s == nil || s.client == nil {
+		return nil, 0, NewError(http.StatusServiceUnavailable, "GLINK_UNAVAILABLE", "Glink service is not initialized")
+	}
+	username := strings.TrimSpace(s.cfg.Username)
+	projectSlug := strings.TrimSpace(s.cfg.ProjectSlug)
+	if username == "" || projectSlug == "" {
+		ctxUser, ctxSlug := mountedProjectFromContext(ctx)
+		if username == "" {
+			username = ctxUser
+		}
+		if projectSlug == "" {
+			projectSlug = ctxSlug
+		}
+	}
+	if username == "" || projectSlug == "" {
+		return nil, 0, NewError(http.StatusServiceUnavailable, "NEWSLETTER_UNCONFIGURED", "Glink username and projectSlug must be configured for newsletter subscriptions")
+	}
+
+	email := normalizeEmail(in.Email)
+	if !isValidEmail(email) {
+		return nil, 0, NewError(http.StatusBadRequest, "INVALID_EMAIL", "A valid email address is required")
+	}
+
+	if retryAfter, ok := s.newsletterLimiter.allow(clientIP, email, s.now().UTC()); !ok {
+		return nil, retryAfter, NewError(http.StatusTooManyRequests, "RATE_LIMITED", "Too many subscription requests; please wait before retrying")
+	}
+
+	resp, err := s.client.SubscribeNewsletter(ctx, NewsletterSubscribeInput{
+		Username:    username,
+		ProjectSlug: projectSlug,
+		Email:       email,
+		FirstName:   in.FirstName,
+		Honeypot:    in.Honeypot,
+	})
+	if err != nil {
+		return nil, 0, err
+	}
+	return resp, 0, nil
 }
 
 // MarkChangelogsSeen marks changelogs seen_at ONLY (does NOT clear read/unread badge).

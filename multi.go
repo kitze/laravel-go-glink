@@ -12,6 +12,12 @@ import (
 )
 
 type mountedBasePathKey struct{}
+type mountedProjectKey struct{}
+
+type mountedProject struct {
+	username    string
+	projectSlug string
+}
 
 func withMountedBasePath(ctx context.Context, basePath string) context.Context {
 	return context.WithValue(ctx, mountedBasePathKey{}, basePath)
@@ -23,6 +29,21 @@ func mountedBasePathFromContext(ctx context.Context) string {
 	}
 	v, _ := ctx.Value(mountedBasePathKey{}).(string)
 	return v
+}
+
+func withMountedProject(ctx context.Context, username, slug string) context.Context {
+	return context.WithValue(ctx, mountedProjectKey{}, mountedProject{
+		username:    username,
+		projectSlug: slug,
+	})
+}
+
+func mountedProjectFromContext(ctx context.Context) (string, string) {
+	if ctx == nil {
+		return "", ""
+	}
+	v, _ := ctx.Value(mountedProjectKey{}).(mountedProject)
+	return v.username, v.projectSlug
 }
 
 var validMultiSegmentRe = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
@@ -90,7 +111,9 @@ func NewMultiHandler(prefix string, resolver MultiResolver) http.Handler {
 		}
 
 		mountedPrefix := normPrefix + "/" + normUser + "/" + normSlug
-		r2 := r.Clone(withMountedBasePath(r.Context(), mountedPrefix))
+		ctx := withMountedBasePath(r.Context(), mountedPrefix)
+		ctx = withMountedProject(ctx, normUser, normSlug)
+		r2 := r.Clone(ctx)
 		r2.URL.Path = mountedPrefix + "/" + parts[2]
 		svc.ServeHTTP(w, r2)
 	})

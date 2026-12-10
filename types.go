@@ -114,6 +114,34 @@ type Changelog struct {
 	Entries     []ChangelogEntry  `json:"entries"`
 }
 
+// ChangelogFilter scopes changelog queries to an optional release channel,
+// product/app slug, and visibility mode ("cumulative" or "exact").
+type ChangelogFilter struct {
+	Limit   int
+	Channel string
+	App     string
+	Mode    string
+}
+
+// NewsletterSubscribeInput is the payload for Client.SubscribeNewsletter
+// and POST /api/glink/newsletter/subscribe.
+type NewsletterSubscribeInput struct {
+	Username    string `json:"username,omitempty"`
+	ProjectSlug string `json:"projectSlug,omitempty"`
+	Email       string `json:"email"`
+	FirstName   string `json:"firstName,omitempty"`
+	Honeypot    string `json:"honeypot,omitempty"`
+}
+
+// NewsletterSubscribeResponse is returned by POST /api/public/newsletter/subscribe
+// and POST /api/glink/newsletter/subscribe.
+type NewsletterSubscribeResponse struct {
+	OK                  bool    `json:"ok"`
+	Status              string  `json:"status,omitempty"`
+	Message             string  `json:"message,omitempty"`
+	SuggestedCorrection *string `json:"suggestedCorrection,omitempty"`
+}
+
 // Attachment is an uploaded image or video attached to a request or comment.
 type Attachment struct {
 	ID       string `json:"id"`

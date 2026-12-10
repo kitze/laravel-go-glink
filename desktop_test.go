@@ -1294,3 +1294,105 @@ func TestDesktopSecurityHardeningRegressions(t *testing.T) {
 		}
 	})
 }
+
+func TestMultiHandlerReleaseChannelsAndNewsletter(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		lastChangelogQ url.Values
+		lastNewsletter glink.NewsletterSubscribeInput
+	)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/external/changelogs":
+			mu.Lock()
+			lastChangelogQ = r.URL.Query()
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode([]glink.Changelog{
+				{
+					ID:          "chg_nightly_1",
+					Title:       "Nightly build",
+					Slug:        "nightly-1",
+					PublishedAt: time.Now().UTC(),
+					URL:         "https://glink.so/kitze/mindy/changelog/nightly-1",
+				},
+			})
+		case "/api/public/newsletter/subscribe":
+			var in glink.NewsletterSubscribeInput
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			mu.Lock()
+			lastNewsletter = in
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(glink.NewsletterSubscribeResponse{
+				OK:      true,
+				Status:  "subscribed",
+				Message: "Subscribed",
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+
+	svc, err := glink.NewService(glink.Config{
+		BaseURL:          upstream.URL,
+		APIKey:           "glk_multi_key",
+		OwnerScope:       "kitze/mindy:",
+		AllowDesktopCORS: true,
+		ResolveIdentity: func(r *http.Request) (*glink.Caller, error) {
+			return &glink.Caller{
+				UserID:        "desk_user",
+				Email:         "desk@example.com",
+				EmailVerified: true,
+				IsTokenAuth:   true,
+			}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	h := glink.NewMultiHandler("/api/glink", func(_ context.Context, username, slug string) (*glink.Service, error) {
+		if username == "kitze" && slug == "mindy" {
+			return svc, nil
+		}
+		return nil, nil
+	})
+
+	// 1. Multi-project desktop changelog query forwards channel/app/mode
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/glink/kitze/mindy/changelogs?channel=nightly&app=macos&mode=cumulative&limit=10", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("multi changelogs expected 200, got %d %s", rec.Code, rec.Body.String())
+	}
+	mu.Lock()
+	q := lastChangelogQ
+	mu.Unlock()
+	if q.Get("channel") != "nightly" || q.Get("app") != "macos" || q.Get("mode") != "cumulative" || q.Get("limit") != "10" {
+		t.Fatalf("unexpected forwarded multi query: %v", q)
+	}
+
+	// Invalid channel rejected on multi-project route
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/glink/kitze/mindy/changelogs?channel=bad/channel", nil))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid multi channel, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 2. Multi-project newsletter subscribe infers kitze/mindy from mount route
+	req := httptest.NewRequest(http.MethodPost, "/api/glink/kitze/mindy/newsletter/subscribe", strings.NewReader(`{"email":"reader@example.com","firstName":"Reader"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Requested-With", "glink")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("multi newsletter expected 200, got %d %s", rec.Code, rec.Body.String())
+	}
+	mu.Lock()
+	gotNL := lastNewsletter
+	mu.Unlock()
+	if gotNL.Username != "kitze" || gotNL.ProjectSlug != "mindy" || gotNL.Email != "reader@example.com" || gotNL.FirstName != "Reader" {
+		t.Fatalf("unexpected multi newsletter payload: %+v", gotNL)
+	}
+}

@@ -1703,3 +1703,261 @@ func TestBFFSecurityFixesAndWireSync(t *testing.T) {
 	}
 	mock.mu.Unlock()
 }
+
+func TestReleaseChannelsForwardingAndValidation(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		reqPaths []string
+	)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("x-api-key") != "glk_chan_test" {
+			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+			return
+		}
+		if r.URL.Path == "/api/external/changelogs" {
+			mu.Lock()
+			reqPaths = append(reqPaths, r.URL.RequestURI())
+			mu.Unlock()
+			ch := r.URL.Query().Get("channel")
+			if ch == "" {
+				ch = "default"
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode([]glink.Changelog{
+				{
+					ID:          "chg_" + ch,
+					Title:       "Release for " + ch,
+					Slug:        "rel-" + ch,
+					PublishedAt: time.Now().UTC(),
+					URL:         "https://glink.so/kitze/artisto/changelog/rel-" + ch,
+				},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer upstream.Close()
+
+	svc, err := glink.NewService(glink.Config{
+		BaseURL:     upstream.URL,
+		APIKey:      "glk_chan_test",
+		Username:    "kitze",
+		ProjectSlug: "artisto",
+		ResolveIdentity: func(r *http.Request) (*glink.Caller, error) {
+			return &glink.Caller{UserID: "usr_1", Email: "u@example.com", EmailVerified: true}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	// 1. Valid channel/app/mode forwarded cleanly to upstream
+	rec := httptest.NewRecorder()
+	svc.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/glink/changelogs?channel=beta_1.2&app=desktop-mac&mode=exact&limit=25", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d %s", rec.Code, rec.Body.String())
+	}
+	var resp glink.ChangelogsResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if len(resp.Changelogs) != 1 || resp.Changelogs[0].ID != "chg_beta_1.2" {
+		t.Fatalf("unexpected changelogs: %+v", resp.Changelogs)
+	}
+
+	// 2. Different channel uses separate cache bucket and hits upstream with new query params
+	rec = httptest.NewRecorder()
+	svc.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/glink/changelogs?channel=stable&visibilityMode=cumulative", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for stable, got %d %s", rec.Code, rec.Body.String())
+	}
+	var respStable glink.ChangelogsResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &respStable)
+	if len(respStable.Changelogs) != 1 || respStable.Changelogs[0].ID != "chg_stable" {
+		t.Fatalf("expected separate cache entry for stable, got %+v", respStable.Changelogs)
+	}
+
+	mu.Lock()
+	gotPaths := append([]string(nil), reqPaths...)
+	mu.Unlock()
+	if len(gotPaths) != 2 {
+		t.Fatalf("expected 2 upstream changelog fetches, got %d: %v", len(gotPaths), gotPaths)
+	}
+	u0, _ := url.Parse(gotPaths[0])
+	if u0.Query().Get("channel") != "beta_1.2" || u0.Query().Get("app") != "desktop-mac" || u0.Query().Get("mode") != "exact" || u0.Query().Get("limit") != "25" {
+		t.Fatalf("unexpected first upstream query: %q", gotPaths[0])
+	}
+	u1, _ := url.Parse(gotPaths[1])
+	if u1.Query().Get("channel") != "stable" || u1.Query().Get("mode") != "cumulative" {
+		t.Fatalf("unexpected second upstream query: %q", gotPaths[1])
+	}
+
+	// 3. Invalid channel/app/mode rejected with 400 before calling upstream
+	invalidQueries := []string{
+		"/api/glink/changelogs?channel=../evil",
+		"/api/glink/changelogs?channel=..",
+		"/api/glink/changelogs?channel=bad%20space",
+		"/api/glink/changelogs?channel=" + strings.Repeat("a", 65),
+		"/api/glink/changelogs?app=bad/app",
+		"/api/glink/changelogs?mode=bogus",
+	}
+	for _, path := range invalidQueries {
+		rec = httptest.NewRecorder()
+		svc.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("%s expected 400, got %d %s", path, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 4. Widget embed-url supports channel/app/mode/switcher
+	rec = httptest.NewRecorder()
+	svc.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/glink/embed-url?kind=widget&channel=beta&app=mac&mode=exact&switcher=false&authenticated=0", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("embed-url expected 200, got %d %s", rec.Code, rec.Body.String())
+	}
+	var embedResp glink.EmbedURLResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &embedResp)
+	eu, err := url.Parse(embedResp.URL)
+	if err != nil {
+		t.Fatalf("parse embed url: %v", err)
+	}
+	if eu.Query().Get("channel") != "beta" || eu.Query().Get("app") != "mac" || eu.Query().Get("mode") != "exact" || eu.Query().Get("switcher") != "false" {
+		t.Fatalf("unexpected widget embed URL: %q", embedResp.URL)
+	}
+}
+
+func TestNewsletterSubscribeClientAndHandler(t *testing.T) {
+	var (
+		mu             sync.Mutex
+		receivedBodies []glink.NewsletterSubscribeInput
+		sawAPIKey      bool
+	)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/public/newsletter/subscribe" || r.Method != http.MethodPost {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Header.Get("x-api-key") != "" {
+			mu.Lock()
+			sawAPIKey = true
+			mu.Unlock()
+		}
+		var in glink.NewsletterSubscribeInput
+		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+			http.Error(w, `{"error":"bad json"}`, http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		receivedBodies = append(receivedBodies, in)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(glink.NewsletterSubscribeResponse{
+			OK:      true,
+			Status:  "pending_confirmation",
+			Message: "Check your inbox to confirm.",
+		})
+	}))
+	defer upstream.Close()
+
+	// 1. Direct Client.SubscribeNewsletter forwards cleanly without x-api-key
+	client := glink.NewClient(glink.ClientConfig{
+		BaseURL: upstream.URL,
+		APIKey:  "glk_secret_must_not_leak",
+	})
+	clientResp, err := client.SubscribeNewsletter(context.Background(), glink.NewsletterSubscribeInput{
+		Username:    "kitze",
+		ProjectSlug: "artisto",
+		Email:       "Alice@Example.com",
+		FirstName:   "Alice",
+	})
+	if err != nil {
+		t.Fatalf("Client.SubscribeNewsletter: %v", err)
+	}
+	if !clientResp.OK || clientResp.Status != "pending_confirmation" {
+		t.Fatalf("unexpected client response: %+v", clientResp)
+	}
+	mu.Lock()
+	if sawAPIKey {
+		mu.Unlock()
+		t.Fatal("Client.SubscribeNewsletter must NEVER send x-api-key to /api/public/newsletter/subscribe")
+	}
+	mu.Unlock()
+
+	// 2. BFF handler enforces CSRF, ignores spoofed project/username, and rate-limits
+	now := time.Date(2026, 12, 10, 8, 0, 0, 0, time.UTC)
+	svc, err := glink.NewService(glink.Config{
+		BaseURL:       upstream.URL,
+		Username:      "kitze",
+		ProjectSlug:   "artisto",
+		PublicBaseURL: "https://artisto.app",
+		Now:           func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	// CSRF rejection: missing X-Requested-With & non-JSON content-type
+	req := httptest.NewRequest(http.MethodPost, "/api/glink/newsletter/subscribe", strings.NewReader(`{"email":"bob@example.com"}`))
+	req.Header.Set("Content-Type", "text/plain")
+	rec := httptest.NewRecorder()
+	svc.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 CSRF rejection, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// CSRF rejection: cross-site Origin mismatch
+	req = httptest.NewRequest(http.MethodPost, "/api/glink/newsletter/subscribe", strings.NewReader(`{"email":"bob@example.com"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Requested-With", "glink")
+	req.Header.Set("Origin", "https://evil.example")
+	rec = httptest.NewRecorder()
+	svc.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 Origin mismatch, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Invalid email rejected with 400
+	req = httptest.NewRequest(http.MethodPost, "/api/glink/newsletter/subscribe", strings.NewReader(`{"email":"not-an-email"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Requested-With", "glink")
+	req.Header.Set("Origin", "https://artisto.app")
+	rec = httptest.NewRecorder()
+	svc.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 invalid email, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Valid anonymous subscription succeeds and ignores spoofed username/projectSlug in body
+	req = httptest.NewRequest(http.MethodPost, "/api/glink/newsletter/subscribe", strings.NewReader(`{"username":"evil","projectSlug":"other","email":"bob@example.com","firstName":"Bob","honeypot":""}`))
+	req.RemoteAddr = "203.0.113.10:12345"
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Requested-With", "glink")
+	req.Header.Set("Origin", "https://artisto.app")
+	rec = httptest.NewRecorder()
+	svc.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 subscribe, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	mu.Lock()
+	last := receivedBodies[len(receivedBodies)-1]
+	mu.Unlock()
+	if last.Username != "kitze" || last.ProjectSlug != "artisto" || last.Email != "bob@example.com" || last.FirstName != "Bob" {
+		t.Fatalf("unexpected forwarded subscribe payload: %+v", last)
+	}
+
+	// Immediate repeat for same email hits 60s cooldown -> 429 + Retry-After
+	req = httptest.NewRequest(http.MethodPost, "/api/glink/newsletter/subscribe", strings.NewReader(`{"email":"bob@example.com"}`))
+	req.RemoteAddr = "203.0.113.11:12345"
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Requested-With", "glink")
+	req.Header.Set("Origin", "https://artisto.app")
+	rec = httptest.NewRecorder()
+	svc.ServeHTTP(rec, req)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 email cooldown, got %d %s", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get("Retry-After") == "" {
+		t.Fatal("expected Retry-After header on 429 response")
+	}
+}

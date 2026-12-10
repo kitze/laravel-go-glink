@@ -32,6 +32,10 @@ type EmbedOptions struct {
 	VersionFrom     string
 	VersionTo       string
 	ContentOnly     bool
+	Channel         string
+	App             string
+	Mode            string
+	Switcher        *bool
 }
 
 // BuildEmbedURL constructs a themed Glink embed URL for widget, create-request,
@@ -141,6 +145,36 @@ func BuildEmbedURL(baseURL, username, projectSlug string, opts EmbedOptions) (st
 	}
 	if act := strings.TrimSpace(opts.ActivationID); act != "" {
 		q.Set("activationId", act)
+	}
+	if kind == EmbedKindWidget {
+		if ch := strings.TrimSpace(opts.Channel); ch != "" {
+			clean, err := validateScopeToken("channel", ch)
+			if err != nil {
+				return "", err
+			}
+			q.Set("channel", clean)
+		}
+		if app := strings.TrimSpace(opts.App); app != "" {
+			clean, err := validateScopeToken("app", app)
+			if err != nil {
+				return "", err
+			}
+			q.Set("app", clean)
+		}
+		if mode := strings.TrimSpace(opts.Mode); mode != "" {
+			clean, err := validateVisibilityMode(mode)
+			if err != nil {
+				return "", err
+			}
+			q.Set("mode", clean)
+		}
+		if opts.Switcher != nil {
+			if *opts.Switcher {
+				q.Set("switcher", "true")
+			} else {
+				q.Set("switcher", "false")
+			}
+		}
 	}
 	u.RawQuery = q.Encode()
 

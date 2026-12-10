@@ -24,20 +24,78 @@ const (
 	defaultClientTimeout         = 15 * time.Second
 	defaultCacheTTL              = 60 * time.Second
 	defaultStaleWhileReval       = 5 * time.Minute
-	defaultClientUserAgent       = "laravel-go-glink/0.1"
+	defaultClientUserAgent       = "laravel-go-glink/0.2"
 	maxErrorResponseBodyBytes    = 64 * 1024
 	maxUpstreamErrorMessageBytes = 512
 	maxResponseBodyBytes         = 16 * 1024 * 1024
 	defaultChangelogFetchLimit   = 100
+	maxChangelogsCacheEntries    = 256
+	maxNewsletterFirstNameRunes  = 120
+	maxNewsletterHoneypotRunes   = 200
 )
 
-var validRequestIDRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+var (
+	validRequestIDRe  = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+	validScopeTokenRe = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
+)
 
 func validateRequestID(id string) error {
 	if !validRequestIDRe.MatchString(id) {
 		return NewError(http.StatusBadRequest, "INVALID_REQUEST_ID", "Invalid request id")
 	}
 	return nil
+}
+
+func validateScopeToken(label, raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "." || trimmed == ".." || !validScopeTokenRe.MatchString(trimmed) {
+		code := "INVALID_" + strings.ToUpper(strings.ReplaceAll(label, " ", "_"))
+		return "", NewError(http.StatusBadRequest, code, fmt.Sprintf("Invalid %s: must match ^[a-zA-Z0-9._-]{1,64}$", label))
+	}
+	return trimmed, nil
+}
+
+func validateVisibilityMode(raw string) (string, error) {
+	mode := strings.ToLower(strings.TrimSpace(raw))
+	if mode != "cumulative" && mode != "exact" {
+		return "", NewError(http.StatusBadRequest, "INVALID_VISIBILITY_MODE", "mode must be cumulative or exact")
+	}
+	return mode, nil
+}
+
+func validateChangelogFilter(in ChangelogFilter) (ChangelogFilter, error) {
+	out := ChangelogFilter{
+		Limit: clampChangelogLimit(in.Limit),
+	}
+	if ch := strings.TrimSpace(in.Channel); ch != "" {
+		clean, err := validateScopeToken("channel", ch)
+		if err != nil {
+			return ChangelogFilter{}, err
+		}
+		out.Channel = clean
+	}
+	if app := strings.TrimSpace(in.App); app != "" {
+		clean, err := validateScopeToken("app", app)
+		if err != nil {
+			return ChangelogFilter{}, err
+		}
+		out.App = clean
+	}
+	if mode := strings.TrimSpace(in.Mode); mode != "" {
+		clean, err := validateVisibilityMode(mode)
+		if err != nil {
+			return ChangelogFilter{}, err
+		}
+		out.Mode = clean
+	}
+	return out, nil
+}
+
+type changelogsCacheKey struct {
+	limit   int
+	channel string
+	app     string
+	mode    string
 }
 
 // ClientConfig configures a Glink External API HTTP client.
@@ -109,7 +167,7 @@ type Client struct {
 	cacheMu         sync.RWMutex
 	cacheGen        uint64
 	categoriesCache *cacheEntry[[]Category]
-	changelogsCache map[int]*cacheEntry[[]Changelog]
+	changelogsCache map[changelogsCacheKey]*cacheEntry[[]Changelog]
 }
 
 // NewClient constructs a new Glink External API client.
@@ -154,7 +212,7 @@ func NewClient(cfg ClientConfig) *Client {
 		swrWindow:       swr,
 		userAgent:       ua,
 		now:             nowFn,
-		changelogsCache: make(map[int]*cacheEntry[[]Changelog]),
+		changelogsCache: make(map[changelogsCacheKey]*cacheEntry[[]Changelog]),
 	}
 }
 
@@ -169,7 +227,7 @@ func (c *Client) InvalidateCache() {
 	defer c.cacheMu.Unlock()
 	c.cacheGen++
 	c.categoriesCache = nil
-	c.changelogsCache = make(map[int]*cacheEntry[[]Changelog])
+	c.changelogsCache = make(map[changelogsCacheKey]*cacheEntry[[]Changelog])
 }
 
 // ListCategories returns the project's request categories (cached with SWR).
@@ -297,16 +355,32 @@ func (c *Client) fetchCategories(ctx context.Context) ([]Category, error) {
 // ListChangelogs returns published public changelogs (cached with SWR).
 // limit is clamped to 1..100 (default 100).
 func (c *Client) ListChangelogs(ctx context.Context, limit int) ([]Changelog, error) {
+	return c.ListChangelogsWithOptions(ctx, ChangelogFilter{Limit: limit})
+}
+
+// ListChangelogsWithOptions returns published public changelogs scoped by
+// optional release channel, app slug, visibility mode ("cumulative" | "exact"),
+// and limit (cached with SWR per normalized filter).
+func (c *Client) ListChangelogsWithOptions(ctx context.Context, opts ChangelogFilter) ([]Changelog, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	limit = clampChangelogLimit(limit)
+	filter, err := validateChangelogFilter(opts)
+	if err != nil {
+		return nil, err
+	}
+	cacheKey := changelogsCacheKey{
+		limit:   filter.Limit,
+		channel: filter.Channel,
+		app:     filter.App,
+		mode:    filter.Mode,
+	}
 
 	if c.cacheTTL > 0 {
 		now := c.now()
 		// Fast RLock path for fresh hits and in-backoff / in-flight SWR hits.
 		c.cacheMu.RLock()
-		entry := c.changelogsCache[limit]
+		entry := c.changelogsCache[cacheKey]
 		if entry != nil {
 			age := now.Sub(entry.fetchedAt)
 			if age < c.cacheTTL {
@@ -324,7 +398,7 @@ func (c *Client) ListChangelogs(ctx context.Context, limit int) ([]Changelog, er
 
 		// Upgrade to write lock only if we may need to kick off a background refresh.
 		c.cacheMu.Lock()
-		entry = c.changelogsCache[limit]
+		entry = c.changelogsCache[cacheKey]
 		if entry != nil {
 			age := now.Sub(entry.fetchedAt)
 			if age < c.cacheTTL {
@@ -337,7 +411,7 @@ func (c *Client) ListChangelogs(ctx context.Context, limit int) ([]Changelog, er
 				if !entry.refreshing && !now.Before(entry.retryAfter) {
 					entry.refreshing = true
 					gen := c.cacheGen
-					go c.refreshChangelogsAsync(gen, limit)
+					go c.refreshChangelogsAsync(gen, filter, cacheKey)
 				}
 				c.cacheMu.Unlock()
 				return out, nil
@@ -347,11 +421,11 @@ func (c *Client) ListChangelogs(ctx context.Context, limit int) ([]Changelog, er
 	}
 
 	gen := c.currentCacheGen()
-	sfKey := fmt.Sprintf("changelogs:%d:%d", gen, limit)
+	sfKey := fmt.Sprintf("changelogs:%d:%d:%s:%s:%s", gen, filter.Limit, filter.Channel, filter.App, filter.Mode)
 	ch := c.sf.DoChan(sfKey, func() (any, error) {
 		fetchCtx, cancel := context.WithTimeout(context.Background(), defaultClientTimeout)
 		defer cancel()
-		return c.fetchChangelogs(fetchCtx, limit)
+		return c.fetchChangelogs(fetchCtx, filter)
 	})
 
 	select {
@@ -363,18 +437,18 @@ func (c *Client) ListChangelogs(ctx context.Context, limit int) ([]Changelog, er
 		}
 		items := res.Val.([]Changelog)
 		if c.cacheTTL > 0 {
-			c.storeChangelogsCache(gen, limit, items)
+			c.storeChangelogsCache(gen, cacheKey, items)
 		}
 		return cloneChangelogs(items), nil
 	}
 }
 
-func (c *Client) refreshChangelogsAsync(gen uint64, limit int) {
-	sfKey := fmt.Sprintf("changelogs:%d:%d", gen, limit)
+func (c *Client) refreshChangelogsAsync(gen uint64, filter ChangelogFilter, cacheKey changelogsCacheKey) {
+	sfKey := fmt.Sprintf("changelogs:%d:%d:%s:%s:%s", gen, filter.Limit, filter.Channel, filter.App, filter.Mode)
 	val, err, _ := c.sf.Do(sfKey, func() (any, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), defaultClientTimeout)
 		defer cancel()
-		return c.fetchChangelogs(ctx, limit)
+		return c.fetchChangelogs(ctx, filter)
 	})
 
 	c.cacheMu.Lock()
@@ -383,34 +457,62 @@ func (c *Client) refreshChangelogsAsync(gen uint64, limit int) {
 		return
 	}
 	if err != nil {
-		if entry := c.changelogsCache[limit]; entry != nil {
+		if entry := c.changelogsCache[cacheKey]; entry != nil {
 			entry.refreshing = false
 			entry.retryAfter = c.now().Add(c.cacheTTL)
 		}
 		return
 	}
 	items := val.([]Changelog)
-	c.changelogsCache[limit] = &cacheEntry[[]Changelog]{
-		value:     cloneChangelogs(items),
-		fetchedAt: c.now(),
-	}
+	c.setChangelogsCacheLocked(cacheKey, items)
 }
 
-func (c *Client) storeChangelogsCache(gen uint64, limit int, items []Changelog) {
+func (c *Client) storeChangelogsCache(gen uint64, cacheKey changelogsCacheKey, items []Changelog) {
 	c.cacheMu.Lock()
 	defer c.cacheMu.Unlock()
 	if c.cacheGen != gen {
 		return
 	}
-	c.changelogsCache[limit] = &cacheEntry[[]Changelog]{
+	c.setChangelogsCacheLocked(cacheKey, items)
+}
+
+func (c *Client) setChangelogsCacheLocked(cacheKey changelogsCacheKey, items []Changelog) {
+	now := c.now()
+	if _, exists := c.changelogsCache[cacheKey]; !exists && len(c.changelogsCache) >= maxChangelogsCacheEntries {
+		// Evict expired entries first; if still at capacity, reset map to bound memory.
+		maxAge := c.cacheTTL + c.swrWindow
+		if maxAge < c.cacheTTL {
+			maxAge = c.cacheTTL
+		}
+		for k, v := range c.changelogsCache {
+			if now.Sub(v.fetchedAt) >= maxAge {
+				delete(c.changelogsCache, k)
+			}
+		}
+		if len(c.changelogsCache) >= maxChangelogsCacheEntries {
+			c.changelogsCache = make(map[changelogsCacheKey]*cacheEntry[[]Changelog])
+		}
+	}
+	c.changelogsCache[cacheKey] = &cacheEntry[[]Changelog]{
 		value:     cloneChangelogs(items),
-		fetchedAt: c.now(),
+		fetchedAt: now,
 	}
 }
 
-func (c *Client) fetchChangelogs(ctx context.Context, limit int) ([]Changelog, error) {
+func (c *Client) fetchChangelogs(ctx context.Context, filter ChangelogFilter) ([]Changelog, error) {
 	var items []Changelog
-	path := "/api/external/changelogs?limit=" + strconv.Itoa(limit)
+	q := url.Values{}
+	q.Set("limit", strconv.Itoa(filter.Limit))
+	if filter.Channel != "" {
+		q.Set("channel", filter.Channel)
+	}
+	if filter.App != "" {
+		q.Set("app", filter.App)
+	}
+	if filter.Mode != "" {
+		q.Set("mode", filter.Mode)
+	}
+	path := "/api/external/changelogs?" + q.Encode()
 	if err := c.doJSON(ctx, http.MethodGet, path, nil, &items); err != nil {
 		return nil, err
 	}
@@ -641,11 +743,61 @@ func (c *Client) GetMe(ctx context.Context, bearerToken string) (*GlinkAccountPr
 	return &out, nil
 }
 
+// SubscribeNewsletter subscribes a contact to a public Glink project newsletter
+// via POST /api/public/newsletter/subscribe without leaking x-api-key.
+func (c *Client) SubscribeNewsletter(ctx context.Context, req NewsletterSubscribeInput) (*NewsletterSubscribeResponse, error) {
+	username, err := validateScopeToken("username", req.Username)
+	if err != nil {
+		return nil, err
+	}
+	projectSlug, err := validateScopeToken("projectSlug", req.ProjectSlug)
+	if err != nil {
+		return nil, err
+	}
+	email := normalizeEmail(req.Email)
+	if !isValidEmail(email) {
+		return nil, NewError(http.StatusBadRequest, "INVALID_EMAIL", "A valid email address is required")
+	}
+
+	firstName := sanitizeControlChars(req.FirstName)
+	if utf8.RuneCountInString(firstName) > maxNewsletterFirstNameRunes {
+		return nil, NewError(http.StatusBadRequest, "INVALID_FIRST_NAME", "firstName must be 120 characters or fewer")
+	}
+	honeypot := strings.TrimSpace(req.Honeypot)
+	if utf8.RuneCountInString(honeypot) > maxNewsletterHoneypotRunes {
+		honeypot = truncateRunes(honeypot, maxNewsletterHoneypotRunes)
+	}
+
+	payload := NewsletterSubscribeInput{
+		Username:    username,
+		ProjectSlug: projectSlug,
+		Email:       email,
+		FirstName:   firstName,
+		Honeypot:    honeypot,
+	}
+
+	var out NewsletterSubscribeResponse
+	if err := c.doPublicJSON(ctx, http.MethodPost, "/api/public/newsletter/subscribe", payload, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *Client) doPublicJSON(ctx context.Context, method, path string, reqBody any, respBody any) error {
+	if c == nil {
+		return NewError(http.StatusServiceUnavailable, "GLINK_UNAVAILABLE", "Glink client is not initialized")
+	}
+	return c.executeJSON(ctx, method, path, reqBody, respBody, false)
+}
+
 func (c *Client) doJSON(ctx context.Context, method, path string, reqBody any, respBody any, opts ...CallOption) error {
 	if c == nil || c.apiKey == "" {
 		return NewError(http.StatusServiceUnavailable, "GLINK_DISABLED", "Glink API key is not configured")
 	}
+	return c.executeJSON(ctx, method, path, reqBody, respBody, true, opts...)
+}
 
+func (c *Client) executeJSON(ctx context.Context, method, path string, reqBody any, respBody any, includeAPIKey bool, opts ...CallOption) error {
 	var co callOptions
 	for _, opt := range opts {
 		if opt != nil {
@@ -666,7 +818,9 @@ func (c *Client) doJSON(ctx context.Context, method, path string, reqBody any, r
 	if err != nil {
 		return fmt.Errorf("glink: build request %s %s: %w", method, path, err)
 	}
-	req.Header.Set("x-api-key", c.apiKey)
+	if includeAPIKey {
+		req.Header.Set("x-api-key", c.apiKey)
+	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", c.userAgent)
 	if reqBody != nil {

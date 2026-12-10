@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -58,6 +59,7 @@ func mountBFFRoutes(g *routing.Router, h web.Handler, namePrefix string) {
 	g.Delete("/desktop/auth", h).Name(namePrefix + "desktop.auth.revoke")
 	g.Post("/desktop/oauth/start", h).Name(namePrefix + "desktop.oauth.start")
 	g.Get("/desktop/oauth/poll", h).Name(namePrefix + "desktop.oauth.poll")
+	g.Post("/newsletter/subscribe", h).Name(namePrefix + "newsletter.subscribe")
 
 	for _, p := range []string{
 		"/status",
@@ -85,6 +87,7 @@ func mountBFFRoutes(g *routing.Router, h web.Handler, namePrefix string) {
 		"/desktop/auth",
 		"/desktop/oauth/start",
 		"/desktop/oauth/poll",
+		"/newsletter/subscribe",
 	} {
 		g.Options(p, h)
 	}
@@ -247,6 +250,12 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.handleDesktopOAuthPoll(w, r)
+
+	case subpath == "/newsletter/subscribe":
+		if !requireMethod(w, r, http.MethodPost) {
+			return
+		}
+		s.handleNewsletterSubscribe(w, r)
 
 	default:
 		writeBFFError(w, NewError(http.StatusNotFound, "NOT_FOUND", "Endpoint not found"))
@@ -415,8 +424,9 @@ func (s *Service) handleListChangelogs(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	q := r.URL.Query()
 	limit := defaultChangelogFetchLimit
-	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
 		n, err := strconv.Atoi(raw)
 		if err != nil {
 			writeBFFError(w, NewError(http.StatusBadRequest, "INVALID_LIMIT", "limit must be an integer"))
@@ -430,8 +440,61 @@ func (s *Service) handleListChangelogs(w http.ResponseWriter, r *http.Request) {
 		}
 		limit = n
 	}
-	resp, err := s.ListChangelogs(r.Context(), caller, limit)
+	mode := q.Get("mode")
+	if strings.TrimSpace(mode) == "" {
+		mode = q.Get("visibilityMode")
+	}
+	filter, err := validateChangelogFilter(ChangelogFilter{
+		Limit:   limit,
+		Channel: q.Get("channel"),
+		App:     q.Get("app"),
+		Mode:    mode,
+	})
 	if err != nil {
+		writeBFFError(w, err)
+		return
+	}
+	resp, err := s.ListChangelogsWithOptions(r.Context(), caller, filter)
+	if err != nil {
+		writeBFFError(w, err)
+		return
+	}
+	writeBFFJSON(w, http.StatusOK, resp)
+}
+
+func (s *Service) handleNewsletterSubscribe(w http.ResponseWriter, r *http.Request) {
+	var caller *Caller
+	if s.cfg.EnableDesktopAuth || s.cfg.ResolveIdentity != nil {
+		if resolved, err := s.ResolveCaller(r); err == nil && resolved != nil && resolved.IsTokenAuth {
+			caller = resolved
+		}
+	}
+	if !s.checkCSRF(w, r, caller) {
+		return
+	}
+
+	var body struct {
+		Email     string `json:"email"`
+		FirstName string `json:"firstName,omitempty"`
+		Honeypot  string `json:"honeypot,omitempty"`
+	}
+	if err := decodeBFFJSON(r, &body); err != nil {
+		writeBFFError(w, err)
+		return
+	}
+	resp, retryAfter, err := s.SubscribeNewsletter(r.Context(), s.clientIP(r), NewsletterSubscribeInput{
+		Email:     body.Email,
+		FirstName: body.FirstName,
+		Honeypot:  body.Honeypot,
+	})
+	if err != nil {
+		if retryAfter > 0 {
+			secs := int(math.Ceil(retryAfter.Seconds()))
+			if secs < 1 {
+				secs = 1
+			}
+			w.Header().Set("Retry-After", strconv.Itoa(secs))
+		}
 		writeBFFError(w, err)
 		return
 	}
@@ -988,6 +1051,16 @@ func (s *Service) handleEmbedURL(w http.ResponseWriter, r *http.Request) {
 		VersionFrom:     q.Get("versionFrom"),
 		VersionTo:       q.Get("versionTo"),
 		ContentOnly:     parseBoolParam(q.Get("contentOnly")),
+		Channel:         q.Get("channel"),
+		App:             q.Get("app"),
+		Mode:            q.Get("mode"),
+	}
+	if strings.TrimSpace(opts.Mode) == "" {
+		opts.Mode = q.Get("visibilityMode")
+	}
+	if rawSwitcher := strings.TrimSpace(q.Get("switcher")); rawSwitcher != "" {
+		val := parseBoolParam(rawSwitcher)
+		opts.Switcher = &val
 	}
 	if opts.BackgroundColor == "" {
 		opts.BackgroundColor = q.Get("bg")

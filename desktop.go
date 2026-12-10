@@ -36,6 +36,13 @@ const (
 	desktopSessionTouchInterval   = time.Hour
 	maxDesktopDeviceNameRunes     = 100
 	maxDesktopOAuthErrorRunes     = 120
+
+	newsletterIPWindow         = 10 * time.Minute
+	newsletterIPMaxPerWindow   = 10
+	newsletterEmailCooldown    = 60 * time.Second
+	newsletterEmailHourWindow  = time.Hour
+	newsletterEmailMaxPerHour  = 5
+	newsletterLimiterMaxEntries = 4096
 )
 
 var validDeepLinkSchemeRe = regexp.MustCompile(`^[a-z][a-z0-9+.-]{0,31}$`)
@@ -336,6 +343,91 @@ func (l *desktopOTPLimiter) clearConfirmFailures(challengeID string) {
 	l.mu.Lock()
 	delete(l.challengeFailures, challengeID)
 	l.mu.Unlock()
+}
+
+// newsletterLimiter enforces bounded local rate limits on POST /newsletter/subscribe
+// before forwarding to Glink's public newsletter endpoint:
+//   - 10 requests per 10 minutes per client IP
+//   - 60s cooldown and 5 requests per hour per canonicalized email
+type newsletterLimiter struct {
+	mu           sync.Mutex
+	ipTimestamps map[string][]time.Time
+	emailLast    map[string]time.Time
+	emailHourly  map[string][]time.Time
+}
+
+func newNewsletterLimiter() *newsletterLimiter {
+	return &newsletterLimiter{
+		ipTimestamps: make(map[string][]time.Time),
+		emailLast:    make(map[string]time.Time),
+		emailHourly:  make(map[string][]time.Time),
+	}
+}
+
+func (l *newsletterLimiter) allow(ip, email string, now time.Time) (retryAfter time.Duration, ok bool) {
+	now = now.UTC()
+	ipCutoff := now.Add(-newsletterIPWindow)
+	hourCutoff := now.Add(-newsletterEmailHourWindow)
+	emailKey := canonicalOTPEmailKey(email)
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if len(l.ipTimestamps) > newsletterLimiterMaxEntries {
+		pruneTimestampMap(l.ipTimestamps, ipCutoff)
+	}
+	if len(l.emailLast) > newsletterLimiterMaxEntries {
+		emailCutoff := now.Add(-newsletterEmailCooldown)
+		for k, ts := range l.emailLast {
+			if ts.Before(emailCutoff) {
+				delete(l.emailLast, k)
+			}
+		}
+	}
+	if len(l.emailHourly) > newsletterLimiterMaxEntries {
+		pruneTimestampMap(l.emailHourly, hourCutoff)
+	}
+
+	if ip != "" {
+		kept := pruneTimestampsForKey(l.ipTimestamps, ip, ipCutoff)
+		if len(kept) >= newsletterIPMaxPerWindow {
+			wait := kept[0].Add(newsletterIPWindow).Sub(now)
+			if wait < time.Second {
+				wait = time.Second
+			}
+			return wait, false
+		}
+	}
+
+	if emailKey != "" {
+		if last, exists := l.emailLast[emailKey]; exists {
+			nextAllowed := last.Add(newsletterEmailCooldown)
+			if now.Before(nextAllowed) {
+				wait := nextAllowed.Sub(now)
+				if wait < time.Second {
+					wait = time.Second
+				}
+				return wait, false
+			}
+		}
+		hourlyKept := pruneTimestampsForKey(l.emailHourly, emailKey, hourCutoff)
+		if len(hourlyKept) >= newsletterEmailMaxPerHour {
+			wait := hourlyKept[0].Add(newsletterEmailHourWindow).Sub(now)
+			if wait < time.Second {
+				wait = time.Second
+			}
+			return wait, false
+		}
+	}
+
+	if ip != "" {
+		l.ipTimestamps[ip] = append(l.ipTimestamps[ip], now)
+	}
+	if emailKey != "" {
+		l.emailLast[emailKey] = now
+		l.emailHourly[emailKey] = append(l.emailHourly[emailKey], now)
+	}
+	return 0, true
 }
 
 func (s *Service) clientIP(r *http.Request) string {
