@@ -430,34 +430,56 @@ func (l *newsletterLimiter) allow(ip, email string, now time.Time) (retryAfter t
 	return 0, true
 }
 
+func parseClientIPString(raw string) (string, bool) {
+	candidate := strings.TrimSpace(raw)
+	if candidate == "" {
+		return "", false
+	}
+	if h, _, err := net.SplitHostPort(candidate); err == nil {
+		candidate = h
+	}
+	candidate = strings.TrimPrefix(strings.TrimSuffix(candidate, "]"), "[")
+	if ip := net.ParseIP(candidate); ip != nil {
+		return ip.String(), true
+	}
+	return "", false
+}
+
 func (s *Service) clientIP(r *http.Request) string {
 	if r == nil {
 		return ""
 	}
 	if s.cfg.TrustProxyHeaders {
-		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-			// Take the rightmost valid IP hop appended by the trusted reverse proxy
-			// (never the client-spoofable leftmost hop).
-			parts := strings.Split(xff, ",")
+		if xffValues := r.Header.Values("X-Forwarded-For"); len(xffValues) > 0 {
+			// Walk all X-Forwarded-For header values right-to-left to take the
+			// rightmost hop appended by the trusted reverse proxy (never the
+			// client-spoofable leftmost hop or an earlier header line).
+			var parts []string
+			for _, hdr := range xffValues {
+				for _, part := range strings.Split(hdr, ",") {
+					if trimmed := strings.TrimSpace(part); trimmed != "" {
+						parts = append(parts, trimmed)
+					}
+				}
+			}
 			for i := len(parts) - 1; i >= 0; i-- {
-				candidate := strings.TrimSpace(parts[i])
-				if ip := net.ParseIP(candidate); ip != nil {
-					return ip.String()
+				if ip, ok := parseClientIPString(parts[i]); ok {
+					return ip
 				}
 			}
 		}
-		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
-			if ip := net.ParseIP(xri); ip != nil {
-				return ip.String()
+		if xriValues := r.Header.Values("X-Real-IP"); len(xriValues) == 1 && !strings.Contains(xriValues[0], ",") {
+			if ip, ok := parseClientIPString(xriValues[0]); ok {
+				return ip
 			}
 		}
 	}
 	host := strings.TrimSpace(r.RemoteAddr)
+	if ip, ok := parseClientIPString(host); ok {
+		return ip
+	}
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
-	}
-	if ip := net.ParseIP(host); ip != nil {
-		return ip.String()
 	}
 	return host
 }

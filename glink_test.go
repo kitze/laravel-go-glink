@@ -1961,3 +1961,103 @@ func TestNewsletterSubscribeClientAndHandler(t *testing.T) {
 		t.Fatal("expected Retry-After header on 429 response")
 	}
 }
+
+func TestNewsletterLimiterRespectsTrustProxyHeaders(t *testing.T) {
+	t.Parallel()
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"success":true,"status":"subscribed"}`))
+	}))
+	defer upstream.Close()
+
+	now := time.Date(2026, 12, 10, 8, 0, 0, 0, time.UTC)
+
+	// 1. TrustProxyHeaders=false (default): spoofed X-Forwarded-For / X-Real-IP are ignored,
+	//    so 11 requests from the same RemoteAddr with distinct spoofed headers hit 429 on #11.
+	svcNoProxy, err := glink.NewService(glink.Config{
+		BaseURL:           upstream.URL,
+		APIKey:            "glk_test_key",
+		EncryptionSecret:  "newsletter-proxy-secret-32-bytes!",
+		Username:          "kitze",
+		ProjectSlug:       "artisto",
+		PublicBaseURL:     "https://artisto.app",
+		TrustProxyHeaders: false,
+		Now:               func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewService no-proxy: %v", err)
+	}
+
+	for i := 0; i < 10; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/api/glink/newsletter/subscribe",
+			strings.NewReader(fmt.Sprintf(`{"email":"user%d@example.com"}`, i)))
+		req.RemoteAddr = "198.51.100.42:50000"
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Requested-With", "glink")
+		req.Header.Set("Origin", "https://artisto.app")
+		req.Header.Set("X-Forwarded-For", fmt.Sprintf("203.0.113.%d", i+1))
+		req.Header.Set("X-Real-IP", fmt.Sprintf("203.0.113.%d", i+100))
+		rec := httptest.NewRecorder()
+		svcNoProxy.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("no-proxy attempt %d = %d, want 200 (%s)", i+1, rec.Code, rec.Body.String())
+		}
+	}
+	req11 := httptest.NewRequest(http.MethodPost, "/api/glink/newsletter/subscribe", strings.NewReader(`{"email":"user10@example.com"}`))
+	req11.RemoteAddr = "198.51.100.42:50001"
+	req11.Header.Set("Content-Type", "application/json")
+	req11.Header.Set("X-Requested-With", "glink")
+	req11.Header.Set("Origin", "https://artisto.app")
+	req11.Header.Set("X-Forwarded-For", "203.0.113.250")
+	req11.Header.Set("X-Real-IP", "203.0.113.251")
+	rec11 := httptest.NewRecorder()
+	svcNoProxy.ServeHTTP(rec11, req11)
+	if rec11.Code != http.StatusTooManyRequests {
+		t.Fatalf("TrustProxyHeaders=false allowed XFF bypass on 11th request: got %d (%s)", rec11.Code, rec11.Body.String())
+	}
+
+	// 2. TrustProxyHeaders=true: uses rightmost X-Forwarded-For across multiple header lines,
+	//    so spoofing leftmost/first XFF header cannot bypass the 10-per-IP limit.
+	svcProxy, err := glink.NewService(glink.Config{
+		BaseURL:           upstream.URL,
+		APIKey:            "glk_test_key",
+		EncryptionSecret:  "newsletter-proxy-secret-32-bytes!",
+		Username:          "kitze",
+		ProjectSlug:       "artisto",
+		PublicBaseURL:     "https://artisto.app",
+		TrustProxyHeaders: true,
+		Now:               func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewService proxy: %v", err)
+	}
+
+	for i := 0; i < 10; i++ {
+		req := httptest.NewRequest(http.MethodPost, "/api/glink/newsletter/subscribe",
+			strings.NewReader(fmt.Sprintf(`{"email":"proxy%d@example.com"}`, i)))
+		req.RemoteAddr = "127.0.0.1:8080"
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Requested-With", "glink")
+		req.Header.Set("Origin", "https://artisto.app")
+		req.Header.Add("X-Forwarded-For", fmt.Sprintf("10.0.0.%d", i+1))
+		req.Header.Add("X-Forwarded-For", "198.51.100.77")
+		rec := httptest.NewRecorder()
+		svcProxy.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("proxy attempt %d = %d, want 200 (%s)", i+1, rec.Code, rec.Body.String())
+		}
+	}
+	reqProxy11 := httptest.NewRequest(http.MethodPost, "/api/glink/newsletter/subscribe", strings.NewReader(`{"email":"proxy10@example.com"}`))
+	reqProxy11.RemoteAddr = "127.0.0.1:8080"
+	reqProxy11.Header.Set("Content-Type", "application/json")
+	reqProxy11.Header.Set("X-Requested-With", "glink")
+	reqProxy11.Header.Set("Origin", "https://artisto.app")
+	reqProxy11.Header.Add("X-Forwarded-For", "10.0.0.99")
+	reqProxy11.Header.Add("X-Forwarded-For", "198.51.100.77")
+	recProxy11 := httptest.NewRecorder()
+	svcProxy.ServeHTTP(recProxy11, reqProxy11)
+	if recProxy11.Code != http.StatusTooManyRequests {
+		t.Fatalf("TrustProxyHeaders=true allowed multi-header XFF bypass: got %d (%s)", recProxy11.Code, recProxy11.Body.String())
+	}
+}
