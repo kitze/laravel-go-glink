@@ -126,7 +126,11 @@ func BuildEmbedURL(baseURL, username, projectSlug string, opts EmbedOptions) (st
 		return "", fmt.Errorf("glink: unsupported embed kind %q", kind)
 	}
 
-	u = u.JoinPath(segments...)
+	escaped := make([]string, len(segments))
+	for i, segment := range segments {
+		escaped[i] = url.PathEscape(segment)
+	}
+	u = u.JoinPath(escaped...)
 	u.Fragment = ""
 
 	q := url.Values{}

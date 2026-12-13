@@ -1,10 +1,10 @@
 package glink
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"net/http"
 	"net/url"
@@ -501,26 +501,22 @@ func (s *Service) handleNewsletterSubscribe(w http.ResponseWriter, r *http.Reque
 	writeBFFJSON(w, http.StatusOK, resp)
 }
 
-type idsBody struct {
-	IDs []string `json:"ids"`
-}
-
 func (s *Service) handleChangelogsSeen(w http.ResponseWriter, r *http.Request) {
 	caller, ok := s.authenticate(w, r)
 	if !ok {
 		return
 	}
-	var body idsBody
-	if err := decodeBFFJSON(r, &body); err != nil {
-		writeBFFError(w, err)
-		return
-	}
-	count, err := s.MarkChangelogsSeen(r.Context(), caller, body.IDs)
+	ids, err := decodeChangelogIDsBody(r, true)
 	if err != nil {
-		writeBFFError(w, err)
+		s.writeError(w, err)
 		return
 	}
-	writeBFFJSON(w, http.StatusOK, map[string]any{"ok": true, "count": count})
+	count, err := s.MarkChangelogsSeen(r.Context(), caller, ids)
+	if err != nil {
+		s.writeError(w, err)
+		return
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{"ok": true, "count": count})
 }
 
 func (s *Service) handleChangelogsRead(w http.ResponseWriter, r *http.Request) {
@@ -528,17 +524,17 @@ func (s *Service) handleChangelogsRead(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	var body idsBody
-	if err := decodeBFFJSON(r, &body); err != nil {
-		writeBFFError(w, err)
-		return
-	}
-	count, err := s.MarkChangelogsRead(r.Context(), caller, body.IDs)
+	ids, err := decodeChangelogIDsBody(r, true)
 	if err != nil {
-		writeBFFError(w, err)
+		s.writeError(w, err)
 		return
 	}
-	writeBFFJSON(w, http.StatusOK, map[string]any{"ok": true, "count": count})
+	count, err := s.MarkChangelogsRead(r.Context(), caller, ids)
+	if err != nil {
+		s.writeError(w, err)
+		return
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{"ok": true, "count": count})
 }
 
 func (s *Service) handleChangelogsUnread(w http.ResponseWriter, r *http.Request) {
@@ -546,17 +542,17 @@ func (s *Service) handleChangelogsUnread(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
-	var body idsBody
-	if err := decodeBFFJSON(r, &body); err != nil {
-		writeBFFError(w, err)
-		return
-	}
-	count, err := s.MarkChangelogsUnread(r.Context(), caller, body.IDs)
+	ids, err := decodeChangelogIDsBody(r, false)
 	if err != nil {
-		writeBFFError(w, err)
+		s.writeError(w, err)
 		return
 	}
-	writeBFFJSON(w, http.StatusOK, map[string]any{"ok": true, "count": count})
+	count, err := s.MarkChangelogsUnread(r.Context(), caller, ids)
+	if err != nil {
+		s.writeError(w, err)
+		return
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{"ok": true, "count": count})
 }
 
 func (s *Service) handleListRequests(w http.ResponseWriter, r *http.Request) {
@@ -775,7 +771,7 @@ func (s *Service) handleAccountConnect(w http.ResponseWriter, r *http.Request) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     s.cfg.OAuthCookieName,
 		Value:    sealed,
-		Path:     s.effectiveBasePath(r) + "/account",
+		Path:     joinRoutePath(s.effectiveBasePath(r), "/account"),
 		HttpOnly: true,
 		Secure:   s.isSecureRequest(r),
 		SameSite: http.SameSiteLaxMode,
@@ -849,7 +845,7 @@ func (s *Service) handleAccountCallback(w http.ResponseWriter, r *http.Request) 
 	clearCookie := &http.Cookie{
 		Name:     s.cfg.OAuthCookieName,
 		Value:    "",
-		Path:     s.effectiveBasePath(r) + "/account",
+		Path:     joinRoutePath(s.effectiveBasePath(r), "/account"),
 		HttpOnly: true,
 		Secure:   s.isSecureRequest(r),
 		SameSite: http.SameSiteLaxMode,
@@ -1091,9 +1087,9 @@ func (s *Service) effectiveBasePath(r *http.Request) string {
 }
 
 func (s *Service) callbackURL(r *http.Request) string {
-	basePath := s.effectiveBasePath(r)
+	callbackPath := joinRoutePath(s.effectiveBasePath(r), "/account/callback")
 	if s.cfg.PublicBaseURL != "" {
-		return s.cfg.PublicBaseURL + basePath + "/account/callback"
+		return s.cfg.PublicBaseURL + callbackPath
 	}
 	scheme := "http"
 	if s.isSecureRequest(r) {
@@ -1110,7 +1106,7 @@ func (s *Service) callbackURL(r *http.Request) string {
 			}
 		}
 	}
-	return scheme + "://" + host + basePath + "/account/callback"
+	return scheme + "://" + host + callbackPath
 }
 
 func (s *Service) isSecureRequest(r *http.Request) bool {
@@ -1181,38 +1177,158 @@ func decodeBFFJSON(r *http.Request, dst any) error {
 		return nil
 	}
 	defer r.Body.Close()
-	dec := json.NewDecoder(io.LimitReader(r.Body, maxBFFRequestBodyBytes))
-	if err := dec.Decode(dst); err != nil {
-		if errors.Is(err, io.EOF) {
-			return nil
-		}
+	raw, exceeded, err := readBoundedBytes(r.Body, maxBFFRequestBodyBytes)
+	if err != nil {
+		return NewError(http.StatusBadRequest, "INVALID_JSON", "Invalid JSON request body")
+	}
+	if exceeded {
+		return NewError(http.StatusRequestEntityTooLarge, "REQUEST_BODY_TOO_LARGE", "Request body exceeds maximum allowed size")
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil
+	}
+	if bytes.Equal(trimmed, []byte("null")) {
+		return NewError(http.StatusBadRequest, "INVALID_JSON", "Invalid JSON request body")
+	}
+	if err := json.Unmarshal(trimmed, dst); err != nil {
 		return NewError(http.StatusBadRequest, "INVALID_JSON", "Invalid JSON request body")
 	}
 	return nil
 }
 
+func decodeChangelogIDsBody(r *http.Request, allowAll bool) ([]string, error) {
+	if r == nil || r.Body == nil {
+		if allowAll {
+			return nil, nil
+		}
+		return nil, NewError(http.StatusBadRequest, "INVALID_IDS", "At least one changelog id is required")
+	}
+	defer r.Body.Close()
+	raw, exceeded, err := readBoundedBytes(r.Body, maxBFFRequestBodyBytes)
+	if err != nil {
+		return nil, NewError(http.StatusBadRequest, "INVALID_JSON", "Invalid JSON request body")
+	}
+	if exceeded {
+		return nil, NewError(http.StatusRequestEntityTooLarge, "REQUEST_BODY_TOO_LARGE", "Request body exceeds maximum allowed size")
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		if allowAll {
+			return nil, nil
+		}
+		return nil, NewError(http.StatusBadRequest, "INVALID_IDS", "At least one changelog id is required")
+	}
+	if trimmed[0] != '{' {
+		return nil, NewError(http.StatusBadRequest, "INVALID_JSON", "Invalid JSON request body")
+	}
+
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &fields); err != nil {
+		return nil, NewError(http.StatusBadRequest, "INVALID_JSON", "Invalid JSON request body")
+	}
+	for key := range fields {
+		if key != "ids" && key != "all" {
+			return nil, NewError(http.StatusBadRequest, "INVALID_JSON", "Unknown field in changelog mutation request")
+		}
+	}
+
+	rawIDs, hasIDs := fields["ids"]
+	rawAll, hasAll := fields["all"]
+
+	var allFlag bool
+	if hasAll {
+		if bytes.Equal(bytes.TrimSpace(rawAll), []byte("null")) {
+			return nil, NewError(http.StatusBadRequest, "INVALID_JSON", "Invalid JSON request body")
+		}
+		if err := json.Unmarshal(rawAll, &allFlag); err != nil {
+			return nil, NewError(http.StatusBadRequest, "INVALID_JSON", "Invalid JSON request body")
+		}
+	}
+
+	if hasIDs {
+		if bytes.Equal(bytes.TrimSpace(rawIDs), []byte("null")) {
+			return nil, NewError(http.StatusBadRequest, "INVALID_IDS", "ids must be an array of changelog ids")
+		}
+		var ids []string
+		if err := json.Unmarshal(rawIDs, &ids); err != nil {
+			return nil, NewError(http.StatusBadRequest, "INVALID_JSON", "Invalid JSON request body")
+		}
+		if hasAll && allFlag && len(ids) > 0 {
+			return nil, NewError(http.StatusBadRequest, "INVALID_IDS", "Cannot specify both ids and all=true")
+		}
+		if len(ids) > 0 && len(dedupeNonEmptyIDs(ids)) == 0 {
+			return nil, NewError(http.StatusBadRequest, "INVALID_IDS", "At least one valid changelog id is required")
+		}
+		if len(ids) == 0 && !allowAll {
+			return nil, NewError(http.StatusBadRequest, "INVALID_IDS", "At least one changelog id is required")
+		}
+		return ids, nil
+	}
+
+	if hasAll {
+		if !allFlag || !allowAll {
+			return nil, NewError(http.StatusBadRequest, "INVALID_IDS", "At least one changelog id is required")
+		}
+		return nil, nil
+	}
+
+	// Empty JSON object `{}` preserves the documented bulk mark-all behavior for
+	// seen/read while unread still requires explicit ids.
+	if allowAll {
+		return nil, nil
+	}
+	return nil, NewError(http.StatusBadRequest, "INVALID_IDS", "At least one changelog id is required")
+}
+
+func (s *Service) writeJSON(w http.ResponseWriter, status int, payload any) {
+	writeBFFJSONWithHook(w, status, payload, s.reportError)
+}
+
+func (s *Service) writeError(w http.ResponseWriter, err error) {
+	writeBFFErrorWithHook(w, err, s.reportError)
+}
+
 func writeBFFJSON(w http.ResponseWriter, status int, payload any) {
+	writeBFFJSONWithHook(w, status, payload, nil)
+}
+
+func writeBFFJSONWithHook(w http.ResponseWriter, status int, payload any, onErr func(string, error)) {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		if onErr != nil {
+			onErr("encode_response", err)
+		}
+		status = http.StatusInternalServerError
+		raw = []byte(`{"code":"INTERNAL_SERVER_ERROR","error":"Internal server error"}`)
+	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "private, no-store")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(payload)
+	if _, err := w.Write(append(raw, '\n')); err != nil && onErr != nil {
+		onErr("write_response", err)
+	}
 }
 
 func writeBFFError(w http.ResponseWriter, err error) {
+	writeBFFErrorWithHook(w, err, nil)
+}
+
+func writeBFFErrorWithHook(w http.ResponseWriter, err error, onErr func(string, error)) {
 	var ge *GlinkError
 	if errors.As(err, &ge) {
 		status := ge.Status
 		if status < 400 || status > 599 {
 			status = http.StatusInternalServerError
 		}
-		writeBFFJSON(w, status, ge)
+		writeBFFJSONWithHook(w, status, ge, onErr)
 		return
 	}
-	writeBFFJSON(w, http.StatusInternalServerError, &GlinkError{
+	writeBFFJSONWithHook(w, http.StatusInternalServerError, &GlinkError{
 		Status:  http.StatusInternalServerError,
 		Code:    "INTERNAL_SERVER_ERROR",
 		Message: "Internal server error",
-	})
+	}, onErr)
 }
 
 func writeOAuthCallbackError(w http.ResponseWriter, popup bool, status int, code, msg string) {

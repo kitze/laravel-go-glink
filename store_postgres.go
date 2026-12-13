@@ -870,3 +870,194 @@ func (p *PostgresStore) PollDesktopOAuthState(ctx context.Context, pollTokenHash
 	}
 	return &st, nil
 }
+
+// CompleteDesktopOAuthWithAccountLink atomically persists link and transitions
+// the pending desktop OAuth state row to "completed" in one SQL transaction.
+func (p *PostgresStore) CompleteDesktopOAuthWithAccountLink(ctx context.Context, stateHash string, link AccountLink) error {
+	if strings.TrimSpace(stateHash) == "" {
+		return fmt.Errorf("glink: state hash is required")
+	}
+	if err := validateOwnerID(link.OwnerID); err != nil {
+		return err
+	}
+
+	now := time.Now().UTC()
+	linkedAt := link.LinkedAt.UTC()
+	if link.LinkedAt.IsZero() {
+		linkedAt = now
+	}
+	updatedAt := link.UpdatedAt.UTC()
+	if link.UpdatedAt.IsZero() {
+		updatedAt = now
+	}
+
+	tx, err := p.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("glink: complete desktop oauth begin tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	res, err := tx.ExecContext(ctx, `
+		UPDATE glink_desktop_oauth_states
+		SET status = $2, error_msg = ''
+		WHERE state_hash = $1 AND status = 'pending'
+	`, stateHash, DesktopOAuthStatusCompleted)
+	if err != nil {
+		return fmt.Errorf("glink: complete desktop oauth state: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("glink: complete desktop oauth state rows affected: %w", err)
+	}
+	if n == 0 {
+		return ErrNotPending
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO glink_account_links (
+			owner_id, glink_user_id, glink_username, glink_name, glink_email,
+			glink_avatar_url, access_token_enc, refresh_token_enc,
+			token_expires_at, linked_at, updated_at
+		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+		ON CONFLICT (owner_id) DO UPDATE SET
+			glink_user_id = EXCLUDED.glink_user_id,
+			glink_username = EXCLUDED.glink_username,
+			glink_name = EXCLUDED.glink_name,
+			glink_email = EXCLUDED.glink_email,
+			glink_avatar_url = EXCLUDED.glink_avatar_url,
+			access_token_enc = EXCLUDED.access_token_enc,
+			refresh_token_enc = EXCLUDED.refresh_token_enc,
+			token_expires_at = EXCLUDED.token_expires_at,
+			updated_at = EXCLUDED.updated_at
+	`,
+		link.OwnerID,
+		link.GlinkUserID,
+		link.GlinkUsername,
+		link.GlinkName,
+		link.GlinkEmail,
+		link.GlinkAvatarURL,
+		link.AccessTokenEnc,
+		link.RefreshTokenEnc,
+		link.TokenExpiresAt.UTC(),
+		linkedAt,
+		updatedAt,
+	); err != nil {
+		return fmt.Errorf("glink: upsert account link: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("glink: complete desktop oauth commit: %w", err)
+	}
+	return nil
+}
+
+// PollDesktopOAuthStateWithAccount atomically reads the desktop OAuth state and
+// (when status == "completed") the linked account inside one SQL transaction,
+// setting delivered_at only after all required reads succeed.
+func (p *PostgresStore) PollDesktopOAuthStateWithAccount(ctx context.Context, pollTokenHash, ownerID string, now time.Time) (*DesktopOAuthState, *AccountLink, error) {
+	if err := validateOwnerID(ownerID); err != nil {
+		return nil, nil, err
+	}
+	if strings.TrimSpace(pollTokenHash) == "" {
+		return nil, nil, nil
+	}
+	ts := now.UTC()
+
+	tx, err := p.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, nil, fmt.Errorf("glink: poll desktop oauth state begin tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var (
+		st          DesktopOAuthState
+		consumedAt  sql.NullTime
+		deliveredAt sql.NullTime
+	)
+	err = tx.QueryRowContext(ctx, `
+		SELECT state_hash, poll_token_hash, owner_id, code_verifier_enc,
+		       redirect_uri, deep_link_url, status, error_msg,
+		       expires_at, consumed_at, delivered_at, created_at
+		FROM glink_desktop_oauth_states
+		WHERE poll_token_hash = $1 AND owner_id = $2
+		FOR UPDATE
+	`, pollTokenHash, ownerID).Scan(
+		&st.StateHash,
+		&st.PollTokenHash,
+		&st.OwnerID,
+		&st.CodeVerifierEnc,
+		&st.RedirectURI,
+		&st.DeepLinkURL,
+		&st.Status,
+		&st.ErrorMsg,
+		&st.ExpiresAt,
+		&consumedAt,
+		&deliveredAt,
+		&st.CreatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil, nil
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("glink: poll desktop oauth state select: %w", err)
+	}
+
+	st.ExpiresAt = st.ExpiresAt.UTC()
+	st.CreatedAt = st.CreatedAt.UTC()
+	if deliveredAt.Valid || !st.ExpiresAt.After(ts) {
+		return nil, nil, nil
+	}
+	if consumedAt.Valid {
+		t := consumedAt.Time.UTC()
+		st.ConsumedAt = &t
+	}
+
+	var linkPtr *AccountLink
+	if st.Status == DesktopOAuthStatusCompleted {
+		var link AccountLink
+		err = tx.QueryRowContext(ctx, `
+			SELECT owner_id, glink_user_id, glink_username, glink_name, glink_email,
+			       glink_avatar_url, access_token_enc, refresh_token_enc,
+			       token_expires_at, linked_at, updated_at
+			FROM glink_account_links
+			WHERE owner_id = $1
+		`, ownerID).Scan(
+			&link.OwnerID,
+			&link.GlinkUserID,
+			&link.GlinkUsername,
+			&link.GlinkName,
+			&link.GlinkEmail,
+			&link.GlinkAvatarURL,
+			&link.AccessTokenEnc,
+			&link.RefreshTokenEnc,
+			&link.TokenExpiresAt,
+			&link.LinkedAt,
+			&link.UpdatedAt,
+		)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, nil, fmt.Errorf("glink: poll desktop oauth get account link: %w", err)
+		}
+		if err == nil {
+			link.TokenExpiresAt = link.TokenExpiresAt.UTC()
+			link.LinkedAt = link.LinkedAt.UTC()
+			link.UpdatedAt = link.UpdatedAt.UTC()
+			linkPtr = &link
+		}
+	}
+
+	if isTerminalDesktopOAuthStatus(st.Status) {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE glink_desktop_oauth_states
+			SET delivered_at = $2
+			WHERE poll_token_hash = $1
+		`, pollTokenHash, ts); err != nil {
+			return nil, nil, fmt.Errorf("glink: poll desktop oauth state mark delivered: %w", err)
+		}
+		st.DeliveredAt = cloneTimePtr(&ts)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, nil, fmt.Errorf("glink: poll desktop oauth state commit: %w", err)
+	}
+	return &st, linkPtr, nil
+}

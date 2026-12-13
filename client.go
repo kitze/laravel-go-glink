@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -282,9 +284,7 @@ func (c *Client) ListCategories(ctx context.Context) ([]Category, error) {
 	gen := c.currentCacheGen()
 	sfKey := fmt.Sprintf("categories:%d", gen)
 	ch := c.sf.DoChan(sfKey, func() (any, error) {
-		fetchCtx, cancel := context.WithTimeout(context.Background(), defaultClientTimeout)
-		defer cancel()
-		return c.fetchCategories(fetchCtx)
+		return c.fetchAndStoreCategories(gen)
 	})
 
 	select {
@@ -295,38 +295,39 @@ func (c *Client) ListCategories(ctx context.Context) ([]Category, error) {
 			return nil, res.Err
 		}
 		cats := res.Val.([]Category)
-		if c.cacheTTL > 0 {
-			c.storeCategoriesCache(gen, cats)
-		}
 		return slices.Clone(cats), nil
 	}
 }
 
 func (c *Client) refreshCategoriesAsync(gen uint64) {
 	sfKey := fmt.Sprintf("categories:%d", gen)
-	val, err, _ := c.sf.Do(sfKey, func() (any, error) {
-		ctx, cancel := context.WithTimeout(context.Background(), defaultClientTimeout)
-		defer cancel()
-		return c.fetchCategories(ctx)
+	_, _, _ = c.sf.Do(sfKey, func() (any, error) {
+		return c.fetchAndStoreCategories(gen)
 	})
+}
 
+func (c *Client) fetchAndStoreCategories(gen uint64) ([]Category, error) {
+	fetchCtx, cancel := context.WithTimeout(context.Background(), defaultClientTimeout)
+	defer cancel()
+	cats, err := c.fetchCategories(fetchCtx)
+	if err != nil {
+		c.markCategoriesRefreshFailed(gen)
+		return nil, err
+	}
+	if c.cacheTTL > 0 {
+		c.storeCategoriesCache(gen, cats)
+	}
+	return cats, nil
+}
+
+func (c *Client) markCategoriesRefreshFailed(gen uint64) {
 	c.cacheMu.Lock()
 	defer c.cacheMu.Unlock()
-	if c.cacheGen != gen {
+	if c.cacheGen != gen || c.categoriesCache == nil {
 		return
 	}
-	if err != nil {
-		if c.categoriesCache != nil {
-			c.categoriesCache.refreshing = false
-			c.categoriesCache.retryAfter = c.now().Add(c.cacheTTL)
-		}
-		return
-	}
-	cats := val.([]Category)
-	c.categoriesCache = &cacheEntry[[]Category]{
-		value:     slices.Clone(cats),
-		fetchedAt: c.now(),
-	}
+	c.categoriesCache.refreshing = false
+	c.categoriesCache.retryAfter = c.now().Add(c.cacheTTL)
 }
 
 func (c *Client) storeCategoriesCache(gen uint64, cats []Category) {
@@ -423,9 +424,7 @@ func (c *Client) ListChangelogsWithOptions(ctx context.Context, opts ChangelogFi
 	gen := c.currentCacheGen()
 	sfKey := fmt.Sprintf("changelogs:%d:%d:%s:%s:%s", gen, filter.Limit, filter.Channel, filter.App, filter.Mode)
 	ch := c.sf.DoChan(sfKey, func() (any, error) {
-		fetchCtx, cancel := context.WithTimeout(context.Background(), defaultClientTimeout)
-		defer cancel()
-		return c.fetchChangelogs(fetchCtx, filter)
+		return c.fetchAndStoreChangelogs(gen, filter, cacheKey)
 	})
 
 	select {
@@ -436,35 +435,41 @@ func (c *Client) ListChangelogsWithOptions(ctx context.Context, opts ChangelogFi
 			return nil, res.Err
 		}
 		items := res.Val.([]Changelog)
-		if c.cacheTTL > 0 {
-			c.storeChangelogsCache(gen, cacheKey, items)
-		}
 		return cloneChangelogs(items), nil
 	}
 }
 
 func (c *Client) refreshChangelogsAsync(gen uint64, filter ChangelogFilter, cacheKey changelogsCacheKey) {
 	sfKey := fmt.Sprintf("changelogs:%d:%d:%s:%s:%s", gen, filter.Limit, filter.Channel, filter.App, filter.Mode)
-	val, err, _ := c.sf.Do(sfKey, func() (any, error) {
-		ctx, cancel := context.WithTimeout(context.Background(), defaultClientTimeout)
-		defer cancel()
-		return c.fetchChangelogs(ctx, filter)
+	_, _, _ = c.sf.Do(sfKey, func() (any, error) {
+		return c.fetchAndStoreChangelogs(gen, filter, cacheKey)
 	})
+}
 
+func (c *Client) fetchAndStoreChangelogs(gen uint64, filter ChangelogFilter, cacheKey changelogsCacheKey) ([]Changelog, error) {
+	fetchCtx, cancel := context.WithTimeout(context.Background(), defaultClientTimeout)
+	defer cancel()
+	items, err := c.fetchChangelogs(fetchCtx, filter)
+	if err != nil {
+		c.markChangelogsRefreshFailed(gen, cacheKey)
+		return nil, err
+	}
+	if c.cacheTTL > 0 {
+		c.storeChangelogsCache(gen, cacheKey, items)
+	}
+	return items, nil
+}
+
+func (c *Client) markChangelogsRefreshFailed(gen uint64, cacheKey changelogsCacheKey) {
 	c.cacheMu.Lock()
 	defer c.cacheMu.Unlock()
 	if c.cacheGen != gen {
 		return
 	}
-	if err != nil {
-		if entry := c.changelogsCache[cacheKey]; entry != nil {
-			entry.refreshing = false
-			entry.retryAfter = c.now().Add(c.cacheTTL)
-		}
-		return
+	if entry := c.changelogsCache[cacheKey]; entry != nil {
+		entry.refreshing = false
+		entry.retryAfter = c.now().Add(c.cacheTTL)
 	}
-	items := val.([]Changelog)
-	c.setChangelogsCacheLocked(cacheKey, items)
 }
 
 func (c *Client) storeChangelogsCache(gen uint64, cacheKey changelogsCacheKey, items []Changelog) {
@@ -537,6 +542,9 @@ func (c *Client) CreateUpload(ctx context.Context, req CreateUploadInput, opts .
 	if err := c.doJSON(ctx, http.MethodPost, "/api/external/uploads", req, &out, opts...); err != nil {
 		return nil, err
 	}
+	if strings.TrimSpace(out.ImageID) == "" || strings.TrimSpace(out.UploadURL) == "" {
+		return nil, NewError(http.StatusBadGateway, "GLINK_INVALID_RESPONSE", "Missing upload metadata in Glink response")
+	}
 	return &out, nil
 }
 
@@ -589,6 +597,9 @@ func (c *Client) GetThread(ctx context.Context, id, email string, opts ...CallOp
 	if err := c.doJSON(ctx, http.MethodGet, path, nil, &out, opts...); err != nil {
 		return nil, err
 	}
+	if strings.TrimSpace(out.ID) == "" {
+		return nil, NewError(http.StatusBadGateway, "GLINK_INVALID_RESPONSE", "Missing thread id in Glink response")
+	}
 	normalizeThread(&out)
 	return &out, nil
 }
@@ -602,6 +613,9 @@ func (c *Client) CreateComment(ctx context.Context, requestID string, req Create
 	var out Comment
 	if err := c.doJSON(ctx, http.MethodPost, path, req, &out, opts...); err != nil {
 		return nil, err
+	}
+	if strings.TrimSpace(out.ID) == "" {
+		return nil, NewError(http.StatusBadGateway, "GLINK_INVALID_RESPONSE", "Missing comment id in Glink response")
 	}
 	normalizeComment(&out)
 	return &out, nil
@@ -639,6 +653,9 @@ func (c *Client) CreateReporterSession(ctx context.Context, req ReporterSessionI
 	if err := c.doJSON(ctx, http.MethodPost, "/api/external/reporter-sessions", req, &out, opts...); err != nil {
 		return nil, err
 	}
+	if strings.TrimSpace(out.Token) == "" {
+		return nil, NewError(http.StatusBadGateway, "GLINK_INVALID_RESPONSE", "Missing token in Glink reporter session response")
+	}
 	return &out, nil
 }
 
@@ -655,6 +672,9 @@ func (c *Client) VerifyStart(ctx context.Context, email, purpose string) (*Verif
 	var out VerifyStartResponse
 	if err := c.doJSON(ctx, http.MethodPost, "/api/external/verify/start", body, &out); err != nil {
 		return nil, err
+	}
+	if strings.TrimSpace(out.ChallengeID) == "" {
+		return nil, NewError(http.StatusBadGateway, "GLINK_INVALID_RESPONSE", "Missing challengeId in Glink verification response")
 	}
 	return &out, nil
 }
@@ -739,6 +759,9 @@ func (c *Client) GetMe(ctx context.Context, bearerToken string) (*GlinkAccountPr
 	var out GlinkAccountProfile
 	if err := c.doJSON(ctx, http.MethodGet, "/api/external/me", nil, &out, WithBearerToken(tok)); err != nil {
 		return nil, err
+	}
+	if strings.TrimSpace(out.ID) == "" {
+		return nil, NewError(http.StatusBadGateway, "GLINK_INVALID_RESPONSE", "Missing user id in Glink profile response")
 	}
 	return &out, nil
 }
@@ -835,7 +858,7 @@ func (c *Client) executeJSON(ctx context.Context, method, path string, reqBody a
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return fmt.Errorf("glink: %s %s: %w", method, path, err)
+		return translateTransportError(ctx, method, path, err)
 	}
 	defer resp.Body.Close()
 
@@ -852,14 +875,61 @@ func (c *Client) executeJSON(ctx context.Context, method, path string, reqBody a
 		return NewError(http.StatusBadGateway, "GLINK_EMPTY_RESPONSE", "Empty response from Glink")
 	}
 
-	dec := json.NewDecoder(io.LimitReader(resp.Body, maxResponseBodyBytes))
-	if err := dec.Decode(respBody); err != nil {
-		if errors.Is(err, io.EOF) {
-			return NewError(http.StatusBadGateway, "GLINK_EMPTY_RESPONSE", "Empty response from Glink")
-		}
-		return fmt.Errorf("glink: decode response %s %s: %w", method, path, err)
+	raw, exceeded, err := readBoundedBytes(resp.Body, maxResponseBodyBytes)
+	if err != nil {
+		return translateTransportError(ctx, method, path, err)
+	}
+	if exceeded {
+		return NewError(http.StatusBadGateway, "GLINK_RESPONSE_TOO_LARGE", "Upstream Glink response exceeds maximum allowed size")
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return NewError(http.StatusBadGateway, "GLINK_EMPTY_RESPONSE", "Empty response from Glink")
+	}
+	if bytes.Equal(trimmed, []byte("null")) && !isSlicePointer(respBody) {
+		return NewError(http.StatusBadGateway, "GLINK_INVALID_RESPONSE", "Unexpected null response from Glink")
+	}
+	if err := json.Unmarshal(trimmed, respBody); err != nil {
+		return wrapError(http.StatusBadGateway, "GLINK_INVALID_RESPONSE", "Invalid JSON response from Glink", err)
 	}
 	return nil
+}
+
+func readBoundedBytes(r io.Reader, limit int64) ([]byte, bool, error) {
+	data, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, false, err
+	}
+	if int64(len(data)) > limit {
+		return nil, true, nil
+	}
+	return data, false, nil
+}
+
+func isSlicePointer(v any) bool {
+	if v == nil {
+		return false
+	}
+	rv := reflect.ValueOf(v)
+	return rv.Kind() == reflect.Pointer && rv.Elem().Kind() == reflect.Slice
+}
+
+func translateTransportError(ctx context.Context, method, path string, err error) error {
+	if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+		return fmt.Errorf("glink: %s %s: %w", method, path, err)
+	}
+	if isTimeoutError(err) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return wrapError(http.StatusGatewayTimeout, "GLINK_UPSTREAM_TIMEOUT", "Upstream Glink request timed out", err)
+	}
+	return wrapError(http.StatusBadGateway, "GLINK_UPSTREAM_UNAVAILABLE", "Upstream Glink request failed", err)
+}
+
+func isTimeoutError(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
 }
 
 func parseGlinkError(status int, raw []byte) *GlinkError {

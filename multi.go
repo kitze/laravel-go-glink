@@ -110,11 +110,11 @@ func NewMultiHandler(prefix string, resolver MultiResolver) http.Handler {
 			return
 		}
 
-		mountedPrefix := normPrefix + "/" + normUser + "/" + normSlug
+		mountedPrefix := joinRoutePath(normPrefix, "/"+normUser+"/"+normSlug)
 		ctx := withMountedBasePath(r.Context(), mountedPrefix)
 		ctx = withMountedProject(ctx, normUser, normSlug)
 		r2 := r.Clone(ctx)
-		r2.URL.Path = mountedPrefix + "/" + parts[2]
+		r2.URL.Path = joinRoutePath(mountedPrefix, "/"+parts[2])
 		svc.ServeHTTP(w, r2)
 	})
 }
@@ -127,7 +127,7 @@ func MountMulti(router *routing.Router, prefix string, resolver MultiResolver) {
 	}
 	normPrefix := normalizeRoutePath(prefix, DefaultBasePath)
 	h := web.WrapHandler(NewMultiHandler(normPrefix, resolver))
-	g := router.Prefix(normPrefix + "/{username}/{slug}")
+	g := router.Prefix(joinRoutePath(normPrefix, "/{username}/{slug}"))
 	mountBFFRoutes(g, h, "glink.multi.")
 }
 

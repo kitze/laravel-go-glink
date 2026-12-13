@@ -37,11 +37,11 @@ const (
 	maxDesktopDeviceNameRunes     = 100
 	maxDesktopOAuthErrorRunes     = 120
 
-	newsletterIPWindow         = 10 * time.Minute
-	newsletterIPMaxPerWindow   = 10
-	newsletterEmailCooldown    = 60 * time.Second
-	newsletterEmailHourWindow  = time.Hour
-	newsletterEmailMaxPerHour  = 5
+	newsletterIPWindow          = 10 * time.Minute
+	newsletterIPMaxPerWindow    = 10
+	newsletterEmailCooldown     = 60 * time.Second
+	newsletterEmailHourWindow   = time.Hour
+	newsletterEmailMaxPerHour   = 5
 	newsletterLimiterMaxEntries = 4096
 )
 
@@ -835,7 +835,19 @@ func (s *Service) PollDesktopOAuth(ctx context.Context, caller *Caller, pollToke
 	}
 
 	ownerID := s.scopedOwnerID(caller.UserID)
-	row, err := s.store.PollDesktopOAuthState(ctx, SHA256Hex(tok), ownerID, s.now().UTC())
+	now := s.now().UTC()
+	var (
+		row        *DesktopOAuthState
+		atomicLink *AccountLink
+		hasAtomic  bool
+		err        error
+	)
+	if atomicStore, ok := s.store.(DesktopOAuthAtomicStore); ok {
+		hasAtomic = true
+		row, atomicLink, err = atomicStore.PollDesktopOAuthStateWithAccount(ctx, SHA256Hex(tok), ownerID, now)
+	} else {
+		row, err = s.store.PollDesktopOAuthState(ctx, SHA256Hex(tok), ownerID, now)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -854,9 +866,12 @@ func (s *Service) PollDesktopOAuth(ctx context.Context, caller *Caller, pollToke
 			Error:  row.ErrorMsg,
 		}, nil
 	case DesktopOAuthStatusCompleted:
-		link, err := s.store.GetAccountLink(ctx, ownerID)
-		if err != nil {
-			return nil, err
+		link := atomicLink
+		if !hasAtomic {
+			link, err = s.store.GetAccountLink(ctx, ownerID)
+			if err != nil {
+				return nil, err
+			}
 		}
 		return &DesktopOAuthPollResponse{
 			Status:  DesktopOAuthStatusCompleted,
@@ -956,8 +971,15 @@ func (s *Service) handleDesktopOAuthPoll(w http.ResponseWriter, r *http.Request)
 func (s *Service) handleDesktopOAuthCallback(w http.ResponseWriter, r *http.Request, row *DesktopOAuthState, now time.Time) {
 	completeFail := func(status int, msg string) {
 		safeMsg := sanitizeDesktopOAuthError(msg)
-		if err := s.store.CompleteDesktopOAuthState(r.Context(), row.StateHash, DesktopOAuthStatusFailed, safeMsg); errors.Is(err, ErrNotPending) {
-			writeDesktopOAuthHTML(w, http.StatusConflict, false, "This OAuth authorization has already been finalized", "")
+		failCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+		defer cancel()
+		if err := s.store.CompleteDesktopOAuthState(failCtx, row.StateHash, DesktopOAuthStatusFailed, safeMsg); err != nil {
+			if errors.Is(err, ErrNotPending) {
+				writeDesktopOAuthHTML(w, http.StatusConflict, false, "This OAuth authorization has already been finalized", "")
+				return
+			}
+			s.reportError("complete_desktop_oauth_failed", err)
+			writeDesktopOAuthHTML(w, http.StatusInternalServerError, false, "Failed to finalize desktop OAuth state", "")
 			return
 		}
 		writeDesktopOAuthHTML(w, status, false, safeMsg, "")
@@ -1044,17 +1066,33 @@ func (s *Service) handleDesktopOAuthCallback(w http.ResponseWriter, r *http.Requ
 		LinkedAt:        now,
 		UpdatedAt:       now,
 	}
-	if err := s.store.UpsertAccountLink(r.Context(), link); err != nil {
-		completeFail(http.StatusInternalServerError, "Failed to save linked Glink account")
-		return
-	}
-	if err := s.store.CompleteDesktopOAuthState(r.Context(), row.StateHash, DesktopOAuthStatusCompleted, ""); err != nil {
-		if errors.Is(err, ErrNotPending) {
-			writeDesktopOAuthHTML(w, http.StatusConflict, false, "This OAuth authorization has already been finalized", "")
+	saveCtx, saveCancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+	defer saveCancel()
+
+	if atomicStore, ok := s.store.(DesktopOAuthAtomicStore); ok {
+		if err := atomicStore.CompleteDesktopOAuthWithAccountLink(saveCtx, row.StateHash, link); err != nil {
+			if errors.Is(err, ErrNotPending) {
+				writeDesktopOAuthHTML(w, http.StatusConflict, false, "This OAuth authorization has already been finalized", "")
+				return
+			}
+			s.reportError("complete_desktop_oauth_account", err)
+			completeFail(http.StatusInternalServerError, "Failed to save linked Glink account")
 			return
 		}
-		writeDesktopOAuthHTML(w, http.StatusInternalServerError, false, "Failed to finalize desktop OAuth state", "")
-		return
+	} else {
+		if err := s.store.UpsertAccountLink(saveCtx, link); err != nil {
+			completeFail(http.StatusInternalServerError, "Failed to save linked Glink account")
+			return
+		}
+		if err := s.store.CompleteDesktopOAuthState(saveCtx, row.StateHash, DesktopOAuthStatusCompleted, ""); err != nil {
+			if errors.Is(err, ErrNotPending) {
+				writeDesktopOAuthHTML(w, http.StatusConflict, false, "This OAuth authorization has already been finalized", "")
+				return
+			}
+			s.reportError("complete_desktop_oauth_state", err)
+			writeDesktopOAuthHTML(w, http.StatusInternalServerError, false, "Failed to finalize desktop OAuth state", "")
+			return
+		}
 	}
 
 	writeDesktopOAuthHTML(w, http.StatusOK, true, "Connected to Glink — you can close this tab and return to the app.", row.DeepLinkURL)

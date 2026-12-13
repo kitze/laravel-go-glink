@@ -605,4 +605,33 @@ func TestPostgresStoreIntegration(t *testing.T) {
 	if stMindy.GlinkAccount != nil {
 		t.Fatalf("expected mindy account still nil (isolated from sotto), got %+v", stMindy.GlinkAccount)
 	}
+
+	// Concurrent overlapping MarkSeen / MarkRead in opposite item orders must not deadlock (SQLSTATE 40P01).
+	fwd := []string{"dl_1", "dl_2", "dl_3", "dl_4", "dl_5", "dl_6", "dl_7", "dl_8"}
+	rev := []string{"dl_8", "dl_7", "dl_6", "dl_5", "dl_4", "dl_3", "dl_2", "dl_1"}
+	var dlWg sync.WaitGroup
+	dlErrs := make(chan error, 64)
+	for g := 0; g < 8; g++ {
+		dlWg.Add(1)
+		go func(id int) {
+			defer dlWg.Done()
+			for i := 0; i < 8; i++ {
+				var err error
+				if (id+i)%2 == 0 {
+					_, err = store.MarkSeen(ctx, "deadlock_owner", glink.ItemKindChangelog, fwd, time.Now().UTC())
+				} else {
+					_, err = store.MarkRead(ctx, "deadlock_owner", glink.ItemKindChangelog, rev, time.Now().UTC())
+				}
+				if err != nil {
+					dlErrs <- err
+					return
+				}
+			}
+		}(g)
+	}
+	dlWg.Wait()
+	close(dlErrs)
+	for err := range dlErrs {
+		t.Fatalf("concurrent overlapping MarkSeen/MarkRead failed (possible deadlock): %v", err)
+	}
 }

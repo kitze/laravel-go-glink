@@ -35,6 +35,7 @@ type MemoryStore struct {
 	desktopOAuthStates map[string]DesktopOAuthState // keyed by stateHash
 	desktopOAuthByPoll map[string]string            // pollTokenHash -> stateHash
 	nextQuotaID        int64
+	lastPrune          time.Time
 }
 
 // NewMemoryStore creates an initialized MemoryStore.
@@ -254,10 +255,12 @@ func (m *MemoryStore) UpsertEmailProof(_ context.Context, rec EmailProofRecord) 
 	if err := validateOwnerID(rec.OwnerID); err != nil {
 		return err
 	}
+	now := m.now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.maybePruneLocked(now)
 	if rec.UpdatedAt.IsZero() {
-		rec.UpdatedAt = m.now()
+		rec.UpdatedAt = now
 	}
 	m.emailProofs[rec.OwnerID] = rec
 	return nil
@@ -371,6 +374,7 @@ func (m *MemoryStore) CreateDesktopSession(_ context.Context, sess DesktopSessio
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.maybePruneLocked(now)
 	if _, exists := m.desktopSessions[sess.TokenHash]; exists {
 		return fmt.Errorf("glink: duplicate desktop session token hash")
 	}
@@ -452,6 +456,7 @@ func (m *MemoryStore) CreateDesktopOAuthState(_ context.Context, st DesktopOAuth
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.maybePruneLocked(st.CreatedAt)
 	if _, exists := m.desktopOAuthStates[st.StateHash]; exists {
 		return fmt.Errorf("glink: duplicate desktop oauth state hash")
 	}
@@ -470,8 +475,16 @@ func (m *MemoryStore) ConsumeDesktopOAuthStateByStateHash(_ context.Context, sta
 	ts := now.UTC()
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.maybePruneLocked(ts)
 	st, ok := m.desktopOAuthStates[stateHash]
-	if !ok || st.ConsumedAt != nil || !st.ExpiresAt.After(ts) {
+	if !ok {
+		return nil, nil
+	}
+	if !st.ExpiresAt.After(ts) {
+		m.deleteDesktopOAuthLocked(stateHash, st.PollTokenHash)
+		return nil, nil
+	}
+	if st.ConsumedAt != nil {
 		return nil, nil
 	}
 	st.ConsumedAt = cloneTimePtr(&ts)
@@ -499,28 +512,138 @@ func (m *MemoryStore) CompleteDesktopOAuthState(_ context.Context, stateHash, st
 	return nil
 }
 
-func (m *MemoryStore) PollDesktopOAuthState(_ context.Context, pollTokenHash, ownerID string, now time.Time) (*DesktopOAuthState, error) {
+// CompleteDesktopOAuthWithAccountLink atomically persists link and transitions
+// the pending desktop OAuth state row to "completed" under one lock acquisition.
+func (m *MemoryStore) CompleteDesktopOAuthWithAccountLink(_ context.Context, stateHash string, link AccountLink) error {
+	if strings.TrimSpace(stateHash) == "" {
+		return fmt.Errorf("glink: state hash is required")
+	}
+	if err := validateOwnerID(link.OwnerID); err != nil {
+		return err
+	}
+	now := m.now()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	st, ok := m.desktopOAuthStates[stateHash]
+	if !ok || st.Status != DesktopOAuthStatusPending {
+		return ErrNotPending
+	}
+	if existing, has := m.accountLinks[link.OwnerID]; has && link.LinkedAt.IsZero() {
+		link.LinkedAt = existing.LinkedAt
+	}
+	if link.LinkedAt.IsZero() {
+		link.LinkedAt = now
+	}
+	if link.UpdatedAt.IsZero() {
+		link.UpdatedAt = now
+	}
+	m.accountLinks[link.OwnerID] = link
+	st.Status = DesktopOAuthStatusCompleted
+	st.ErrorMsg = ""
+	m.desktopOAuthStates[stateHash] = st
+	return nil
+}
+
+func (m *MemoryStore) PollDesktopOAuthState(ctx context.Context, pollTokenHash, ownerID string, now time.Time) (*DesktopOAuthState, error) {
+	st, _, err := m.PollDesktopOAuthStateWithAccount(ctx, pollTokenHash, ownerID, now)
+	return st, err
+}
+
+// PollDesktopOAuthStateWithAccount atomically reads the desktop OAuth state and
+// (when completed) the associated account link, removing delivered terminal
+// states from memory so both indexes stay bounded.
+func (m *MemoryStore) PollDesktopOAuthStateWithAccount(_ context.Context, pollTokenHash, ownerID string, now time.Time) (*DesktopOAuthState, *AccountLink, error) {
 	if err := validateOwnerID(ownerID); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if strings.TrimSpace(pollTokenHash) == "" {
-		return nil, nil
+		return nil, nil, nil
 	}
 	ts := now.UTC()
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.maybePruneLocked(ts)
 	stateHash, ok := m.desktopOAuthByPoll[pollTokenHash]
 	if !ok {
-		return nil, nil
+		return nil, nil, nil
 	}
 	st, ok := m.desktopOAuthStates[stateHash]
-	if !ok || !ConstantTimeEqual(st.OwnerID, ownerID) || st.DeliveredAt != nil || !st.ExpiresAt.After(ts) {
-		return nil, nil
+	if !ok {
+		delete(m.desktopOAuthByPoll, pollTokenHash)
+		return nil, nil, nil
+	}
+	if !st.ExpiresAt.After(ts) || st.DeliveredAt != nil {
+		m.deleteDesktopOAuthLocked(stateHash, st.PollTokenHash)
+		return nil, nil, nil
+	}
+	if !ConstantTimeEqual(st.OwnerID, ownerID) {
+		return nil, nil, nil
+	}
+
+	var linkPtr *AccountLink
+	if st.Status == DesktopOAuthStatusCompleted {
+		if link, has := m.accountLinks[ownerID]; has {
+			cpLink := link
+			linkPtr = &cpLink
+		}
 	}
 	if isTerminalDesktopOAuthStatus(st.Status) {
 		st.DeliveredAt = cloneTimePtr(&ts)
-		m.desktopOAuthStates[stateHash] = st
+		// Terminal record has been delivered; remove both maps immediately so
+		// completed OAuth records do not accumulate unboundedly.
+		m.deleteDesktopOAuthLocked(stateHash, st.PollTokenHash)
 	}
 	cp := cloneDesktopOAuthState(st)
-	return &cp, nil
+	return &cp, linkPtr, nil
+}
+
+// PruneExpired removes expired email proofs, expired or revoked desktop
+// sessions, and expired or already-delivered desktop OAuth records from memory.
+// Returns the total number of records removed.
+func (m *MemoryStore) PruneExpired(now time.Time) int {
+	ts := now.UTC()
+	if now.IsZero() {
+		ts = m.now()
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.pruneExpiredLocked(ts)
+}
+
+func (m *MemoryStore) maybePruneLocked(ts time.Time) {
+	if !m.lastPrune.IsZero() && !ts.Before(m.lastPrune) && ts.Sub(m.lastPrune) < time.Minute {
+		return
+	}
+	m.pruneExpiredLocked(ts)
+}
+
+func (m *MemoryStore) pruneExpiredLocked(ts time.Time) int {
+	removed := 0
+	for k, rec := range m.emailProofs {
+		if !rec.ExpiresAt.After(ts) {
+			delete(m.emailProofs, k)
+			removed++
+		}
+	}
+	for k, sess := range m.desktopSessions {
+		if sess.RevokedAt != nil || !sess.ExpiresAt.After(ts) || (!sess.AbsoluteExpiresAt.IsZero() && !sess.AbsoluteExpiresAt.After(ts)) {
+			delete(m.desktopSessions, k)
+			removed++
+		}
+	}
+	for stateHash, st := range m.desktopOAuthStates {
+		if !st.ExpiresAt.After(ts) || st.DeliveredAt != nil {
+			m.deleteDesktopOAuthLocked(stateHash, st.PollTokenHash)
+			removed++
+		}
+	}
+	m.lastPrune = ts
+	return removed
+}
+
+func (m *MemoryStore) deleteDesktopOAuthLocked(stateHash, pollTokenHash string) {
+	delete(m.desktopOAuthStates, stateHash)
+	if pollTokenHash != "" {
+		delete(m.desktopOAuthByPoll, pollTokenHash)
+	}
 }

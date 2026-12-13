@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	laravel "go.laravel.com"
 	"go.laravel.com/config"
@@ -150,6 +153,11 @@ type Config struct {
 	Store Store
 	// ResolveIdentity authenticates incoming BFF HTTP requests.
 	ResolveIdentity IdentityResolver
+	// OnError optionally receives non-fatal internal errors that occur after an
+	// upstream mutation or HTTP response status has already been committed (e.g.
+	// failed best-effort read-state updates, failed upload quota refunds, or
+	// response encoding/write errors).
+	OnError func(op string, err error)
 	// Now optionally overrides the clock (primarily for tests).
 	Now func() time.Time
 }
@@ -231,7 +239,9 @@ func NewService(cfg Config) (*Service, error) {
 
 	store := cfg.Store
 	if store == nil {
-		store = NewMemoryStore()
+		mem := NewMemoryStore()
+		mem.Now = nowFn
+		store = mem
 	}
 
 	client := cfg.Client
@@ -246,7 +256,7 @@ func NewService(cfg Config) (*Service, error) {
 		})
 	}
 
-	enabled := cfg.APIKey != "" || (cfg.Client != nil && cfg.Client.apiKey != "")
+	enabled := client != nil && client.apiKey != ""
 
 	return &Service{
 		cfg:                    cfg,
@@ -284,13 +294,13 @@ func (p *Package) Service() *Service {
 func (p *Package) Register(app *laravel.Registrar) error {
 	env := app.Env()
 	cfg := Config{
-		BaseURL:          env.String("GLINK_BASE_URL", DefaultBaseURL),
-		APIKey:           env.String("GLINK_API_KEY", ""),
-		ProjectID:        env.String("GLINK_PROJECT_ID", ""),
-		Username:         env.String("GLINK_USERNAME", ""),
-		ProjectSlug:      env.String("GLINK_PROJECT_SLUG", ""),
-		SourceApp:        env.String("GLINK_SOURCE_APP", ""),
-		EncryptionSecret: env.String("GLINK_ENCRYPTION_SECRET", ""),
+		BaseURL:           env.String("GLINK_BASE_URL", DefaultBaseURL),
+		APIKey:            env.String("GLINK_API_KEY", ""),
+		ProjectID:         env.String("GLINK_PROJECT_ID", ""),
+		Username:          env.String("GLINK_USERNAME", ""),
+		ProjectSlug:       env.String("GLINK_PROJECT_SLUG", ""),
+		SourceApp:         env.String("GLINK_SOURCE_APP", ""),
+		EncryptionSecret:  env.String("GLINK_ENCRYPTION_SECRET", ""),
 		PublicBaseURL:     env.String("GLINK_PUBLIC_BASE_URL", ""),
 		TrustProxyHeaders: env.Bool("GLINK_TRUST_PROXY_HEADERS", false),
 		BasePath:          env.String("GLINK_BASE_PATH", DefaultBasePath),
@@ -649,7 +659,7 @@ func (s *Service) GetStatus(ctx context.Context, caller *Caller) (*StatusRespons
 		changelogIDs[i] = ch.ID
 	}
 	ownerID := s.scopedOwnerID(caller.UserID)
-	changelogStates, err := s.store.GetItemStates(ctx, ownerID, ItemKindChangelog, changelogIDs)
+	changelogStates, err := getItemStatesBatched(ctx, s.store, ownerID, ItemKindChangelog, changelogIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -676,7 +686,7 @@ func (s *Service) GetStatus(ctx context.Context, caller *Caller) (*StatusRespons
 		for i, item := range reqs {
 			reqIDs[i] = item.ID
 		}
-		reqStates, err := s.store.GetItemStates(ctx, ownerID, ItemKindRequest, reqIDs)
+		reqStates, err := getItemStatesBatched(ctx, s.store, ownerID, ItemKindRequest, reqIDs)
 		if err != nil {
 			return nil, err
 		}
@@ -727,7 +737,7 @@ func (s *Service) ListChangelogsWithOptions(ctx context.Context, caller *Caller,
 	for i, ch := range items {
 		ids[i] = ch.ID
 	}
-	states, err := s.store.GetItemStates(ctx, s.scopedOwnerID(caller.UserID), ItemKindChangelog, ids)
+	states, err := getItemStatesBatched(ctx, s.store, s.scopedOwnerID(caller.UserID), ItemKindChangelog, ids)
 	if err != nil {
 		return nil, err
 	}
@@ -866,6 +876,9 @@ func (s *Service) resolveChangelogIDs(ctx context.Context, ids []string) ([]stri
 		return nil, NewError(http.StatusBadRequest, "TOO_MANY_IDS", "At most 100 ids are allowed per request")
 	}
 	clean := dedupeNonEmptyIDs(ids)
+	if len(ids) > 0 && len(clean) == 0 {
+		return nil, NewError(http.StatusBadRequest, "INVALID_IDS", "At least one valid changelog id is required")
+	}
 	if len(clean) > 0 {
 		for _, id := range clean {
 			if err := validateRequestID(id); err != nil {
@@ -912,7 +925,7 @@ func (s *Service) ListRequests(ctx context.Context, caller *Caller, status strin
 	for i, item := range items {
 		ids[i] = item.ID
 	}
-	states, err := s.store.GetItemStates(ctx, s.scopedOwnerID(caller.UserID), ItemKindRequest, ids)
+	states, err := getItemStatesBatched(ctx, s.store, s.scopedOwnerID(caller.UserID), ItemKindRequest, ids)
 	if err != nil {
 		return nil, err
 	}
@@ -995,7 +1008,7 @@ func (s *Service) CreateRequest(ctx context.Context, caller *Caller, in SubmitRe
 
 	// Auto-mark creator's initial state read so their own newly created request
 	// is never flagged unread.
-	_, _ = s.store.MarkRead(ctx, s.scopedOwnerID(caller.UserID), ItemKindRequest, []string{created.ID}, s.now().UTC())
+	s.markRequestReadBestEffort(ctx, s.scopedOwnerID(caller.UserID), created.ID, s.now().UTC())
 	return created, nil
 }
 
@@ -1097,7 +1110,7 @@ func (s *Service) CreateComment(ctx context.Context, caller *Caller, requestID s
 	if text == "" {
 		return nil, NewError(http.StatusBadRequest, "TEXT_REQUIRED", "comment text is required")
 	}
-	if len(text) > 50000 {
+	if utf8.RuneCountInString(text) > 50000 {
 		return nil, NewError(http.StatusBadRequest, "TEXT_TOO_LONG", "comment text exceeds 50000 characters")
 	}
 	if len(in.ImageIDs) > 20 {
@@ -1118,7 +1131,7 @@ func (s *Service) CreateComment(ctx context.Context, caller *Caller, requestID s
 		return nil, err
 	}
 
-	_, _ = s.store.MarkRead(ctx, s.scopedOwnerID(caller.UserID), ItemKindRequest, []string{requestID}, s.now().UTC())
+	s.markRequestReadBestEffort(ctx, s.scopedOwnerID(caller.UserID), requestID, s.now().UTC())
 	return comment, nil
 }
 
@@ -1194,7 +1207,7 @@ func (s *Service) CreateUpload(ctx context.Context, caller *Caller, in RequestUp
 		return nil, err
 	}
 	if !allowed {
-		return nil, NewError(http.StatusTooManyRequests, "UPLOAD_QUOTA_EXCEEDED", "24-hour upload quota exceeded")
+		return nil, NewError(http.StatusTooManyRequests, "UPLOAD_QUOTA_EXCEEDED", formatUploadQuotaExceededMessage(s.cfg.UploadQuotaWindow))
 	}
 
 	resp, err := s.client.CreateUpload(ctx, CreateUploadInput{
@@ -1204,9 +1217,7 @@ func (s *Service) CreateUpload(ctx context.Context, caller *Caller, in RequestUp
 		FileSize: in.FileSize,
 	}, auth.callOpts...)
 	if err != nil {
-		relCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer cancel()
-		_ = s.store.ReleaseUploadQuota(relCtx, ownerID, reservationID)
+		s.releaseUploadQuotaBestEffort(ctx, ownerID, reservationID)
 		return nil, err
 	}
 	return resp, nil
@@ -1510,4 +1521,83 @@ func normalizeRoutePath(val, fallback string) string {
 		trimmed = strings.TrimRight(trimmed, "/")
 	}
 	return trimmed
+}
+
+func joinRoutePath(prefix, suffix string) string {
+	base := strings.TrimSuffix(prefix, "/")
+	if !strings.HasPrefix(suffix, "/") {
+		suffix = "/" + suffix
+	}
+	return base + suffix
+}
+
+func getItemStatesBatched(ctx context.Context, store Store, ownerID, kind string, ids []string) (map[string]ItemState, error) {
+	if len(ids) == 0 {
+		return map[string]ItemState{}, nil
+	}
+	result := make(map[string]ItemState, len(ids))
+	for batch := range slices.Chunk(ids, maxStoreItemIDs) {
+		states, err := store.GetItemStates(ctx, ownerID, kind, batch)
+		if err != nil {
+			return nil, err
+		}
+		maps.Copy(result, states)
+	}
+	return result, nil
+}
+
+func (s *Service) reportError(op string, err error) {
+	if s != nil && err != nil && s.cfg.OnError != nil {
+		s.cfg.OnError(op, err)
+	}
+}
+
+func (s *Service) retryBestEffortStoreOp(ctx context.Context, op string, fn func(context.Context) error) {
+	const maxAttempts = 3
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if err := fn(cleanupCtx); err == nil {
+			return
+		} else {
+			lastErr = err
+		}
+		if attempt+1 < maxAttempts {
+			backoff := time.Duration(10*(attempt+1)) * time.Millisecond
+			timer := time.NewTimer(backoff)
+			select {
+			case <-cleanupCtx.Done():
+				timer.Stop()
+				s.reportError(op, lastErr)
+				return
+			case <-timer.C:
+			}
+		}
+	}
+	s.reportError(op, lastErr)
+}
+
+func (s *Service) markRequestReadBestEffort(ctx context.Context, ownerID, requestID string, at time.Time) {
+	s.retryBestEffortStoreOp(ctx, "mark_request_read", func(opCtx context.Context) error {
+		_, err := s.store.MarkRead(opCtx, ownerID, ItemKindRequest, []string{requestID}, at)
+		return err
+	})
+}
+
+func (s *Service) releaseUploadQuotaBestEffort(ctx context.Context, ownerID string, reservationID int64) {
+	s.retryBestEffortStoreOp(ctx, "release_upload_quota", func(opCtx context.Context) error {
+		return s.store.ReleaseUploadQuota(opCtx, ownerID, reservationID)
+	})
+}
+
+func formatUploadQuotaExceededMessage(window time.Duration) string {
+	if window == DefaultUploadQuotaWindow {
+		return "24-hour upload quota exceeded"
+	}
+	if window <= 0 {
+		return "Upload quota exceeded"
+	}
+	return fmt.Sprintf("Upload quota exceeded for %s window", window.String())
 }

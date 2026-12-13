@@ -3,6 +3,7 @@ package glink
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 )
@@ -61,11 +62,11 @@ type EmailProofRecord struct {
 // DesktopSession stores an opaque Bearer desktop session minted after
 // confirming a 6-digit email OTP code via POST /desktop/auth/confirm.
 type DesktopSession struct {
-	ID             string
-	TokenHash      string
-	OwnerID        string
-	Email          string
-	DeviceName     string
+	ID                string
+	TokenHash         string
+	OwnerID           string
+	Email             string
+	DeviceName        string
 	EmailProofEnc     string
 	ProofExpiresAt    *time.Time
 	ExpiresAt         time.Time
@@ -160,6 +161,21 @@ type Store interface {
 	PollDesktopOAuthState(ctx context.Context, pollTokenHash, ownerID string, now time.Time) (*DesktopOAuthState, error)
 }
 
+// DesktopOAuthAtomicStore is an optional extension interface implemented by
+// MemoryStore and PostgresStore to execute desktop OAuth account-link +
+// completion and terminal poll + account lookup atomically in one lock or SQL
+// transaction.
+type DesktopOAuthAtomicStore interface {
+	// CompleteDesktopOAuthWithAccountLink atomically persists link and transitions
+	// the pending desktop OAuth state row to "completed". Returns ErrNotPending
+	// without modifying account links if the state row is missing or not pending.
+	CompleteDesktopOAuthWithAccountLink(ctx context.Context, stateHash string, link AccountLink) error
+	// PollDesktopOAuthStateWithAccount atomically loads the unexpired, undelivered
+	// desktop OAuth state and (when status == "completed") the linked account,
+	// marking delivered_at = now only after all required reads succeed.
+	PollDesktopOAuthStateWithAccount(ctx context.Context, pollTokenHash, ownerID string, now time.Time) (*DesktopOAuthState, *AccountLink, error)
+}
+
 func validateOwnerID(ownerID string) error {
 	if strings.TrimSpace(ownerID) == "" {
 		return ErrInvalidOwnerID
@@ -171,7 +187,9 @@ func prepareStoreItemIDs(ids []string) ([]string, error) {
 	if len(ids) > maxStoreItemIDs {
 		return nil, ErrTooManyItems
 	}
-	return dedupeNonEmptyIDs(ids), nil
+	out := dedupeNonEmptyIDs(ids)
+	slices.Sort(out)
+	return out, nil
 }
 
 func dedupeNonEmptyIDs(ids []string) []string {

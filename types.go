@@ -54,6 +54,7 @@ type GlinkError struct {
 	Status  int    `json:"-"`
 	Code    string `json:"code,omitempty"`
 	Message string `json:"error"`
+	cause   error
 }
 
 func (e *GlinkError) Error() string {
@@ -66,12 +67,29 @@ func (e *GlinkError) Error() string {
 	return fmt.Sprintf("glink (%d): %s", e.Status, e.Message)
 }
 
+// Unwrap returns the underlying internal error, if any.
+func (e *GlinkError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.cause
+}
+
 // NewError creates a structured GlinkError.
 func NewError(status int, code, message string) *GlinkError {
 	return &GlinkError{
 		Status:  status,
 		Code:    code,
 		Message: message,
+	}
+}
+
+func wrapError(status int, code, message string, cause error) *GlinkError {
+	return &GlinkError{
+		Status:  status,
+		Code:    code,
+		Message: message,
+		cause:   cause,
 	}
 }
 
