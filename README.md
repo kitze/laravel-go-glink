@@ -262,8 +262,8 @@ mux.Handle("/api/glink/", svc.Handler())
 
 | Method & Path | Purpose |
 | --- | --- |
-| `GET /api/glink/status` | Integration status, unread/unseen bell counts, linked account, categories |
-| `GET /api/glink/changelogs?limit=100` | Public changelogs with per-user `seen`/`read` state |
+| `GET /api/glink/status?channel=&app=&mode=` | Integration status, unread/unseen bell counts (changelog counts scoped by the optional filters), linked account, categories |
+| `GET /api/glink/changelogs?limit=100&channel=&app=&mode=` | Public changelogs with per-user `seen`/`read` state; `mode` is `cumulative` or `exact` (alias `visibilityMode`) |
 | `POST /api/glink/changelogs/seen` | Mark `seen_at` only (does not clear `read_at` / unread badge) |
 | `POST /api/glink/changelogs/read` | Mark `read_at` and `seen_at` (clears unread badge) |
 | `DELETE /api/glink/changelogs/read` / `POST /api/glink/changelogs/unread` | Clear `read_at` to mark unread again |

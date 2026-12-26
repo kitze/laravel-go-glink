@@ -406,12 +406,35 @@ func originsEqual(rawOrigin, rawBase string) bool {
 	return strings.EqualFold(o.Scheme, b.Scheme) && strings.EqualFold(o.Host, b.Host)
 }
 
+// parseChangelogFilterQuery reads and validates the channel, app, and mode
+// (alias: visibilityMode) query parameters shared by the status and changelogs
+// endpoints, so both always resolve the same filter from the same query.
+func parseChangelogFilterQuery(q url.Values, limit int) (ChangelogFilter, error) {
+	mode := q.Get("mode")
+	if strings.TrimSpace(mode) == "" {
+		mode = q.Get("visibilityMode")
+	}
+	return validateChangelogFilter(ChangelogFilter{
+		Limit:   limit,
+		Channel: q.Get("channel"),
+		App:     q.Get("app"),
+		Mode:    mode,
+	})
+}
+
 func (s *Service) handleStatus(w http.ResponseWriter, r *http.Request) {
 	caller, ok := s.authenticate(w, r)
 	if !ok {
 		return
 	}
-	resp, err := s.GetStatus(r.Context(), caller)
+	// Status badges always cover the full default changelog window; any limit
+	// query parameter is ignored here.
+	filter, err := parseChangelogFilterQuery(r.URL.Query(), defaultChangelogFetchLimit)
+	if err != nil {
+		writeBFFError(w, err)
+		return
+	}
+	resp, err := s.GetStatusWithOptions(r.Context(), caller, filter)
 	if err != nil {
 		writeBFFError(w, err)
 		return
@@ -440,16 +463,7 @@ func (s *Service) handleListChangelogs(w http.ResponseWriter, r *http.Request) {
 		}
 		limit = n
 	}
-	mode := q.Get("mode")
-	if strings.TrimSpace(mode) == "" {
-		mode = q.Get("visibilityMode")
-	}
-	filter, err := validateChangelogFilter(ChangelogFilter{
-		Limit:   limit,
-		Channel: q.Get("channel"),
-		App:     q.Get("app"),
-		Mode:    mode,
-	})
+	filter, err := parseChangelogFilterQuery(q, limit)
 	if err != nil {
 		writeBFFError(w, err)
 		return

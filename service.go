@@ -619,10 +619,24 @@ func (s *Service) resolveReportingAuth(ctx context.Context, caller *Caller, inli
 }
 
 // GetStatus returns the caller's Glink integration status, unread/unseen counts,
-// linked Glink account, and project categories.
+// linked Glink account, and project categories. Changelog counts use the
+// project's default visibility; use GetStatusWithOptions to scope them.
 func (s *Service) GetStatus(ctx context.Context, caller *Caller) (*StatusResponse, error) {
+	return s.GetStatusWithOptions(ctx, caller, ChangelogFilter{})
+}
+
+// GetStatusWithOptions is GetStatus with changelog counts scoped by release
+// channel, app slug, and visibility mode ("cumulative" | "exact"). Request
+// counts are never affected by the filter. opts.Limit is ignored: counts always
+// cover the latest 100 matching changelogs.
+func (s *Service) GetStatusWithOptions(ctx context.Context, caller *Caller, opts ChangelogFilter) (*StatusResponse, error) {
 	if caller == nil || strings.TrimSpace(caller.UserID) == "" {
 		return nil, NewError(http.StatusUnauthorized, "UNAUTHORIZED", "Authentication required")
+	}
+	opts.Limit = defaultChangelogFetchLimit
+	filter, err := validateChangelogFilter(opts)
+	if err != nil {
+		return nil, err
 	}
 
 	if !s.Enabled() {
@@ -649,31 +663,10 @@ func (s *Service) GetStatus(ctx context.Context, caller *Caller) (*StatusRespons
 		categories = []Category{}
 	}
 
-	changelogs, err := s.client.ListChangelogs(ctx, defaultChangelogFetchLimit)
+	// Reuse the changelogs endpoint's own counting so badges cannot drift apart.
+	changelogs, err := s.ListChangelogsWithOptions(ctx, caller, filter)
 	if err != nil {
 		return nil, err
-	}
-
-	changelogIDs := make([]string, len(changelogs))
-	for i, ch := range changelogs {
-		changelogIDs[i] = ch.ID
-	}
-	ownerID := s.scopedOwnerID(caller.UserID)
-	changelogStates, err := getItemStatesBatched(ctx, s.store, ownerID, ItemKindChangelog, changelogIDs)
-	if err != nil {
-		return nil, err
-	}
-
-	unseenChangelogs := 0
-	unreadChangelogs := 0
-	for _, ch := range changelogs {
-		st := changelogStates[ch.ID]
-		if st.SeenAt == nil {
-			unseenChangelogs++
-		}
-		if st.ReadAt == nil {
-			unreadChangelogs++
-		}
 	}
 
 	unreadRequests := 0
@@ -686,7 +679,7 @@ func (s *Service) GetStatus(ctx context.Context, caller *Caller) (*StatusRespons
 		for i, item := range reqs {
 			reqIDs[i] = item.ID
 		}
-		reqStates, err := getItemStatesBatched(ctx, s.store, ownerID, ItemKindRequest, reqIDs)
+		reqStates, err := getItemStatesBatched(ctx, s.store, s.scopedOwnerID(caller.UserID), ItemKindRequest, reqIDs)
 		if err != nil {
 			return nil, err
 		}
@@ -704,10 +697,10 @@ func (s *Service) GetStatus(ctx context.Context, caller *Caller) (*StatusRespons
 		CanReport:        auth.emailVerified && auth.email != "",
 		ReportingEmail:   auth.email,
 		GlinkAccount:     auth.account,
-		UnreadChangelogs: unreadChangelogs,
-		UnseenChangelogs: unseenChangelogs,
+		UnreadChangelogs: changelogs.UnreadCount,
+		UnseenChangelogs: changelogs.UnseenCount,
 		UnreadRequests:   unreadRequests,
-		TotalUnread:      unreadChangelogs + unreadRequests,
+		TotalUnread:      changelogs.UnreadCount + unreadRequests,
 		Categories:       categories,
 	}, nil
 }
